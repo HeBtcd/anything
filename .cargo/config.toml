@@ -1,0 +1,6 @@
+[build]
+target = "x86_64-pc-windows-gnullvm"
+
+[target.x86_64-pc-windows-gnullvm]
+# self-contained static CRT: single-binary distribution without MSVC
+rustflags = ["-C", "target-feature=+crt-static"]
