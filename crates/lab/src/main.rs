@@ -3,11 +3,11 @@ use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -61,6 +61,10 @@ enum Commands {
         frag_chunks: usize,
         #[arg(long, default_value_t = 4096)]
         frag_chunk_bytes: usize,
+        /// Keep a helper process alive for this many seconds so the
+        /// delete-pending object remains observable after seed exits.
+        #[arg(long, default_value_t = 0)]
+        pending_hold_secs: u64,
     },
     /// Run concurrent create/rename/delete writers for a fixed duration.
     Churn {
@@ -71,6 +75,12 @@ enum Commands {
         seed: u64,
         #[arg(long, default_value_t = 4)]
         writers: usize,
+    },
+    #[command(hide = true)]
+    HoldOpen {
+        path: PathBuf,
+        #[arg(long)]
+        duration_secs: u64,
     },
 }
 
@@ -116,6 +126,7 @@ struct SeedConfig {
     frag_files: usize,
     frag_chunks: usize,
     frag_chunk_bytes: usize,
+    pending_hold_secs: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -836,15 +847,13 @@ fn scenario_frag(base: &Path, cfg: SeedConfig) -> Result<()> {
     Ok(())
 }
 
-fn scenario_pending_delete(base: &Path, cfg: SeedConfig) -> Result<()> {
-    let scenario = "pending-delete";
-    let dir = base.join("pending-delete");
-    create_dir_logged(&dir, cfg, scenario, "directory")?;
-    let path = dir.join("transient-pending-delete.bin");
-    fs::write(wp(&path), b"delete me while open").context("create pending-delete candidate")?;
-    emit_created(cfg.seed, scenario, &path, "pending-delete-candidate");
+struct PendingDeleteProof {
+    handle: OwnedHandle,
+    probe_reopen_os_error: u32,
+}
 
-    let wide = wide_null(wp(&path).as_os_str());
+fn mark_pending_delete(path: &Path) -> Result<PendingDeleteProof> {
+    let wide = wide_null(wp(path).as_os_str());
     // Unsafe: the path is valid. FILE_SHARE_DELETE permits DeleteFileW to mark
     // the file while this handle remains open.
     let handle = unsafe {
@@ -862,7 +871,7 @@ fn scenario_pending_delete(base: &Path, cfg: SeedConfig) -> Result<()> {
         return Err(os_error("CreateFileW pending-delete"));
     }
     let owned = OwnedHandle(handle);
-    let delete_wide = wide_null(wp(&path).as_os_str());
+    let delete_wide = wide_null(wp(path).as_os_str());
     // Unsafe: delete_wide is a valid NUL-terminated path.
     let ok = unsafe { DeleteFileW(delete_wide.as_ptr()) };
     if ok == 0 {
@@ -882,8 +891,7 @@ fn scenario_pending_delete(base: &Path, cfg: SeedConfig) -> Result<()> {
     if standard_ok == 0 {
         return Err(os_error("GetFileInformationByHandleEx(FileStandardInfo)"));
     }
-    let delete_pending = standard_info.DeletePending != 0;
-    if !delete_pending {
+    if standard_info.DeletePending == 0 {
         bail!("DeleteFileW succeeded but FileStandardInfo.DeletePending is false");
     }
 
@@ -909,6 +917,62 @@ fn scenario_pending_delete(base: &Path, cfg: SeedConfig) -> Result<()> {
         }
         0
     };
+    Ok(PendingDeleteProof {
+        handle: owned,
+        probe_reopen_os_error: probe_error,
+    })
+}
+
+fn scenario_pending_delete(base: &Path, cfg: SeedConfig) -> Result<()> {
+    let scenario = "pending-delete";
+    let dir = base.join("pending-delete");
+    create_dir_logged(&dir, cfg, scenario, "directory")?;
+    let path = dir.join("transient-pending-delete.bin");
+
+    if cfg.pending_hold_secs == 0 {
+        fs::write(wp(&path), b"delete me while open").context("create pending-delete candidate")?;
+        emit_created(cfg.seed, scenario, &path, "pending-delete-candidate");
+        let proof = mark_pending_delete(&path)?;
+        emit_event(
+            cfg.seed,
+            scenario,
+            "delete-mark-while-open",
+            Some(&path),
+            "ok",
+            json!({
+                "transient": true,
+                "delete_pending_verified": true,
+                "probe_reopen_os_error": proof.probe_reopen_os_error,
+                "probe_reopen_unexpectedly_succeeded": proof.probe_reopen_os_error == 0,
+                "note": "the delete state is observable only while a handle remains open; use --pending-hold-secs to keep a helper alive after seed exits"
+            }),
+        );
+        drop(proof.handle);
+        return Ok(());
+    }
+
+    let exe = std::env::current_exe().context("locate current lab executable")?;
+    let mut child = Command::new(exe)
+        .arg("hold-open")
+        .arg(&path)
+        .arg("--duration-secs")
+        .arg(cfg.pending_hold_secs.to_string())
+        .stdout(Stdio::piped())
+        .spawn()
+        .context("spawn pending-delete hold-open helper")?;
+    let stdout = child.stdout.take().context("hold-open helper stdout pipe")?;
+    let mut line = String::new();
+    let bytes = BufReader::new(stdout).read_line(&mut line)?;
+    if bytes == 0 {
+        let status = child.wait().context("wait for failed hold-open helper")?;
+        bail!("hold-open helper produced no readiness line and exited with {status}");
+    }
+    let ready: serde_json::Value = serde_json::from_str(&line)
+        .with_context(|| format!("parse hold-open readiness line: {line}"))?;
+    if ready.get("status").and_then(|v| v.as_str()) != Some("ok") {
+        let _ = child.kill();
+        bail!("hold-open helper failed readiness: {line}");
+    }
     emit_event(
         cfg.seed,
         scenario,
@@ -916,14 +980,34 @@ fn scenario_pending_delete(base: &Path, cfg: SeedConfig) -> Result<()> {
         Some(&path),
         "ok",
         json!({
-            "transient": true,
-            "delete_pending_verified": delete_pending,
-            "probe_reopen_os_error": probe_error,
-            "probe_reopen_unexpectedly_succeeded": probe_error == 0,
-            "note": "the delete state is observable only while a handle remains open; it cannot persist after seed exits"
+            "transient": false,
+            "delete_pending_verified": true,
+            "holder_pid": child.id(),
+            "hold_secs": cfg.pending_hold_secs,
+            "helper_event": ready,
+            "note": "helper process remains alive for the requested duration; the object is deleted when it exits"
         }),
     );
-    drop(owned);
+    drop(child);
+    Ok(())
+}
+
+fn run_hold_open(path: PathBuf, duration_secs: u64) -> Result<()> {
+    if duration_secs == 0 {
+        bail!("hold-open duration must be nonzero");
+    }
+    fs::write(wp(&path), b"delete me while open").context("create hold-open pending-delete candidate")?;
+    let proof = mark_pending_delete(&path)?;
+    emit(json!({
+        "op": "hold-open-ready",
+        "path": path.display().to_string(),
+        "status": "ok",
+        "delete_pending_verified": true,
+        "probe_reopen_os_error": proof.probe_reopen_os_error,
+        "duration_secs": duration_secs,
+    }));
+    thread::sleep(Duration::from_secs(duration_secs));
+    drop(proof.handle);
     Ok(())
 }
 
@@ -1101,6 +1185,7 @@ fn main() -> Result<()> {
             frag_files,
             frag_chunks,
             frag_chunk_bytes,
+            pending_hold_secs,
         } => run_seed(
             root,
             SeedConfig {
@@ -1112,6 +1197,7 @@ fn main() -> Result<()> {
                 frag_files,
                 frag_chunks,
                 frag_chunk_bytes,
+                pending_hold_secs,
             },
         ),
         Commands::Churn {
@@ -1120,6 +1206,10 @@ fn main() -> Result<()> {
             seed,
             writers,
         } => run_churn(root, duration_secs, seed, writers),
+        Commands::HoldOpen {
+            path,
+            duration_secs,
+        } => run_hold_open(path, duration_secs),
     }
 }
 

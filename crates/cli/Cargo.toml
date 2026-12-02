@@ -1,6 +1,16 @@
 [package]
-name = "cli"
+name = "nfa-cli"
 version = "0.1.0"
 edition.workspace = true
 
+[[bin]]
+name = "nfa"
+path = "src/main.rs"
+
 [dependencies]
+core = { path = "../core" }
+ntfs-io = { path = "../ntfs-io" }
+ntfs-parse = { path = "../ntfs-parse" }
+serde_json.workspace = true
+clap.workspace = true
+anyhow.workspace = true
