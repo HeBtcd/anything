@@ -10,6 +10,8 @@ use clap::{Parser, Subcommand};
 use core::fold::fold;
 use core::query::Query;
 
+mod daemon;
+
 #[derive(Parser)]
 #[command(name = "nfa", about = "NTFS-index search for agents")]
 struct Args {
@@ -45,6 +47,12 @@ enum Cmd {
         #[arg(long, default_value = "C")]
         vol: String,
     },
+    /// run the resident daemon: scan once, tail the journal, serve queries
+    /// over loopback TCP. This is the millisecond path — the index stays hot.
+    Daemon {
+        #[arg(long, default_value = "C")]
+        vol: String,
+    },
 }
 
 fn main() -> Result<()> {
@@ -70,6 +78,9 @@ fn main() -> Result<()> {
             });
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
+        Cmd::Daemon { vol } => {
+            daemon::run(&vol)?;
+        }
         Cmd::Find {
             pattern,
             vol,
@@ -79,6 +90,37 @@ fn main() -> Result<()> {
             max_bytes,
             json,
         } => {
+            // fast path: query the resident daemon if one is up (milliseconds
+            // instead of a multi-second cold scan per invocation)
+            if ext.is_empty() && path.is_none() {
+                if let Some(resp) = daemon::query_daemon(&vol, &pattern, max_results) {
+                    if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                        if json {
+                            println!("{}", serde_json::to_string(&resp)?);
+                        } else {
+                            eprintln!(
+                                "total_matches={} query_ms={} health={} (daemon)",
+                                resp.get("total_matches").and_then(|t| t.as_u64()).unwrap_or(0),
+                                resp.get("query_ms").and_then(|t| t.as_f64()).unwrap_or(0.0),
+                                resp.get("health").and_then(|t| t.as_str()).unwrap_or("?"),
+                            );
+                            if let Some(hits) = resp.get("hits").and_then(|h| h.as_array()) {
+                                for h in hits {
+                                    if let Some(p) = h.as_str() {
+                                        println!("{}", p);
+                                    }
+                                }
+                            }
+                        }
+                        return Ok(());
+                    }
+                }
+                if json {
+                    // daemon unavailable: fall through to cold scan silently
+                } else {
+                    eprintln!("[daemon not running — cold scan fallback; start with: nfa daemon]");
+                }
+            }
             let v = ntfs_io::Volume::open(&vol)?;
             let guid = ntfs_io::volume_guid(&vol)?;
             let scan = core::scan::scan_volume(&v, *guid.as_bytes())?;
