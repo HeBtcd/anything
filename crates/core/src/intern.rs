@@ -1,30 +1,29 @@
 ﻿use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-/// Interner for UTF-16 file names, single-storage open-addressed design.
+/// Interner for UTF-16 file names with ASCII compression, single-storage
+/// open-addressed design.
 ///
-/// Memory budget drove this shape: the previous HashMap<Box<[u16]>,u32> +
-/// Vec<Box<[u16]>> design stored every name TWICE plus ~64 bytes of map
-/// overhead per entry (measured: 263 MB for 1.4M unique names on the live
-/// C: scan). This design stores each name once in a flat buffer and pays
-/// 4-8 bytes per entry of table slack:
-///   buf:   all name bytes concatenated        (name_len*2 bytes, once)
-///   spans: (start,len) per id                 (8 bytes per unique name)
-///   table: open-addressed u32 ids, <=2x load  (~8 bytes per unique name)
-/// Expected cost ~36 bytes + raw name bytes per unique name.
+/// Storage: one flat byte buffer. Names whose units are all < 128 (the
+/// overwhelming majority on real dev volumes: build outputs, git objects,
+/// source files) store as ONE byte per unit; other names store as UTF-16LE.
+/// Measured on live C:: raw UTF-16 name bytes were the dominant remaining
+/// memory cost after dedup (interner heap 172MB for 1.43M unique names);
+/// this halves the dominant term.
 ///
-/// Correctness does not depend on hash quality: collisions resolve by
-/// comparing actual bytes through spans+buf, never by hash equality.
+/// spans: (byte_start, len_units | COMPRESSED_FLAG). Correctness never
+/// depends on hash equality: probes compare actual decoded content.
 #[derive(Default)]
 pub struct Interner {
-    buf: Vec<u16>,
-    spans: Vec<(u32, u32)>, // (start, len) in units
-    table: Vec<u32>,        // u32::MAX = empty
+    buf: Vec<u8>,
+    spans: Vec<(u32, u32)>,
+    table: Vec<u32>, // u32::MAX = empty
     mask: usize,
     used: usize,
 }
 
 const EMPTY: u32 = u32::MAX;
+const COMPRESSED: u32 = 1 << 31;
 
 impl Interner {
     fn hash_of(units: &[u16]) -> u64 {
@@ -33,18 +32,39 @@ impl Interner {
         h.finish()
     }
 
+    fn stored_eq(&self, id: u32, units: &[u16]) -> bool {
+        let (s, lf) = self.spans[id as usize];
+        let len = (lf & !COMPRESSED) as usize;
+        if len != units.len() {
+            return false;
+        }
+        let start = s as usize;
+        if lf & COMPRESSED != 0 {
+            // stored as single bytes; equal only if input is all-ascii too
+            self.buf[start..start + len]
+                .iter()
+                .zip(units)
+                .all(|(b, u)| *u < 128 && *b == *u as u8)
+        } else {
+            self.buf[start..start + len * 2]
+                .chunks_exact(2)
+                .zip(units)
+                .all(|(bb, u)| u16::from_le_bytes([bb[0], bb[1]]) == *u)
+        }
+    }
+
     fn grow_if_needed(&mut self) {
         let cap = self.table.len();
         if cap > 0 && self.used * 10 < cap * 7 {
-            return; // below 70% load
+            return;
         }
         let newcap = if cap == 0 { 1024 } else { cap * 2 };
         let mut nt = vec![EMPTY; newcap];
         let mask = newcap - 1;
         for id in 0..self.spans.len() as u32 {
-            let (s, l) = self.spans[id as usize];
-            let units = &self.buf[s as usize..(s + l) as usize];
-            let mut slot = (Self::hash_of(units) as usize) & mask;
+            let mut tmp = Vec::new();
+            self.write_units(id, &mut tmp);
+            let mut slot = (Self::hash_of(&tmp) as usize) & mask;
             while nt[slot] != EMPTY {
                 slot = (slot + 1) & mask;
             }
@@ -63,16 +83,24 @@ impl Interner {
             if id == EMPTY {
                 break;
             }
-            let (s, l) = self.spans[id as usize];
-            if &self.buf[s as usize..(s + l) as usize] == units {
+            if self.stored_eq(id, units) {
                 return id;
             }
             slot = (slot + 1) & self.mask;
         }
         let id = self.spans.len() as u32;
         let start = self.buf.len() as u32;
-        self.buf.extend_from_slice(units);
-        self.spans.push((start, units.len() as u32));
+        let ascii = units.iter().all(|u| *u < 128);
+        let flag = if ascii {
+            self.buf.extend(units.iter().map(|u| *u as u8));
+            COMPRESSED
+        } else {
+            for u in units {
+                self.buf.extend_from_slice(&u.to_le_bytes());
+            }
+            0
+        };
+        self.spans.push((start, units.len() as u32 | flag));
         self.table[slot] = id;
         self.used += 1;
         id
@@ -83,22 +111,45 @@ impl Interner {
         self.intern(&units)
     }
 
-    pub fn get(&self, id: u32) -> &[u16] {
-        let (s, l) = self.spans[id as usize];
-        &self.buf[s as usize..(s + l) as usize]
+    /// decode into caller-provided buffer (hot loops reuse it: zero alloc)
+    pub fn write_units(&self, id: u32, out: &mut Vec<u16>) {
+        out.clear();
+        let (s, lf) = self.spans[id as usize];
+        let len = (lf & !COMPRESSED) as usize;
+        let start = s as usize;
+        if lf & COMPRESSED != 0 {
+            out.extend(self.buf[start..start + len].iter().map(|b| *b as u16));
+        } else {
+            out.extend(
+                self.buf[start..start + len * 2]
+                    .chunks_exact(2)
+                    .map(|bb| u16::from_le_bytes([bb[0], bb[1]])),
+            );
+        }
+    }
+
+    pub fn eq_units(&self, id: u32, units: &[u16]) -> bool {
+        self.stored_eq(id, units)
     }
 
     pub fn get_string(&self, id: u32) -> String {
-        String::from_utf16_lossy(self.get(id))
+        let mut tmp = Vec::new();
+        self.write_units(id, &mut tmp);
+        String::from_utf16_lossy(&tmp)
     }
 
     pub fn len(&self) -> usize {
         self.spans.len()
     }
 
-    /// Rough heap accounting for memory-budget tests.
     pub fn heap_bytes(&self) -> usize {
-        self.buf.capacity() * 2 + self.spans.capacity() * 8 + self.table.capacity() * 4
+        self.buf.capacity() + self.spans.capacity() * 8 + self.table.capacity() * 4
+    }
+
+    /// Reclaim geometric-growth overcapacity after bulk loading (cold scan).
+    pub fn shrink_to_fit(&mut self) {
+        self.buf.shrink_to_fit();
+        self.spans.shrink_to_fit();
     }
 }
 
@@ -142,9 +193,23 @@ mod tests {
     fn empty_and_unicode_names() {
         let mut i = Interner::default();
         let e = i.intern(&[]);
-        assert_eq!(i.get(e), &[] as &[u16]);
-        // same-content probes must hit the same id even after resizes
+        let mut tmp = Vec::new();
+        i.write_units(e, &mut tmp);
+        assert!(tmp.is_empty());
         let again = i.intern(&[]);
         assert_eq!(e, again);
+    }
+
+    #[test]
+    fn mixed_ascii_and_unicode_no_crosswire() {
+        let mut i = Interner::default();
+        // same length, ascii vs non-ascii must never dedupe together
+        let a = i.intern_str("abc");
+        let u_wide: Vec<u16> = vec![0x61, 0x62, 0x162]; // "ab" + s-cedilla-ish
+        let b = i.intern(&u_wide);
+        assert_ne!(a, b);
+        assert!(i.eq_units(a, &[0x61, 0x62, 0x63]));
+        assert!(!i.eq_units(a, &u_wide));
+        assert!(i.eq_units(b, &u_wide));
     }
 }

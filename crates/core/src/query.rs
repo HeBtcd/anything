@@ -1,4 +1,4 @@
-//! Query engine: filter evaluation over the index.
+﻿//! Query engine: filter evaluation over the index.
 //!
 //! Case folding is injected as a function so the integration layer can supply
 //! the volume's real `$UpCase` table; tests inject ASCII folding. Matching
@@ -105,8 +105,7 @@ impl Index {
             let links: Vec<_> = links
                 .into_iter()
                 .filter(|l| {
-                    let name = self.names.get(l.name);
-                    let uname = upcase(name);
+                    let mut raw = Vec::new(); self.names.write_units(l.name, &mut raw); let uname = upcase(&raw);
                     if let Some(sub) = &q.name_substring {
                         if !contains_subslice(&uname, sub) {
                             return false;

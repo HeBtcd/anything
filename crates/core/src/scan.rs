@@ -1,7 +1,7 @@
-//! Cold-start scan: raw `$MFT` parse into the index.
+﻿//! Cold-start scan: raw `$MFT` parse into the index.
 //!
 //! Sequence (order matters for correctness of the hot/cold handoff):
-//! 1. capture (journal_id, next_usn) BEFORE reading anything — events after
+//! 1. capture (journal_id, next_usn) BEFORE reading anything 鈥?events after
 //!    this point are replayed onto the scanned state; scan tearing is
 //!    bounded by this watermark
 //! 2. boot sector -> geometry
@@ -207,6 +207,7 @@ pub fn scan_volume(vol: &Volume, volume_guid: [u8; 16]) -> ScanResult<ColdScan> 
     }
 
     outcome.records_scanned = recno;
+    index.names.shrink_to_fit();
     Ok(ColdScan {
         index,
         upcase,
@@ -344,7 +345,7 @@ fn follow_attribute_list(
             continue;
         }
         // resident form: parse in place. Non-resident form (real on files
-        // with many hardlinks/extensions — the oracle diff caught this):
+        // with many hardlinks/extensions 鈥?the oracle diff caught this):
         // the list payload lives at volume LCNs described by its own data
         // runs and must be read in first.
         let mut owned;
