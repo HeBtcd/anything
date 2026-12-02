@@ -26,12 +26,13 @@ impl fmt::Display for Watermark {
 struct GuidFmt([u8; 16]);
 impl fmt::Display for GuidFmt {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // bytes are stored in canonical text order (matching ntfs-io's Uuid,
+        // which parses the hex text directly); no endianness games here
         let g = &self.0;
-        // GUID text form uses mixed endianness per the first three fields.
         write!(
             f,
             "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-            g[3], g[2], g[1], g[0], g[5], g[4], g[7], g[6],
+            g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7],
             g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]
         )
     }
@@ -53,17 +54,8 @@ impl Watermark {
         let raw: Vec<u8> = (0..16)
             .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok())
             .collect::<Option<_>>()?;
-        // undo the text-form endianness of the first three fields
         let mut g = [0u8; 16];
-        g[0] = raw[3];
-        g[1] = raw[2];
-        g[2] = raw[1];
-        g[3] = raw[0];
-        g[4] = raw[5];
-        g[5] = raw[4];
-        g[6] = raw[7];
-        g[7] = raw[6];
-        g[8..].copy_from_slice(&raw[8..]);
+        g.copy_from_slice(&raw);
         Some(Watermark {
             volume_guid: g,
             journal_id,

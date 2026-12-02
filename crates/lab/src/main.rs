@@ -3,11 +3,11 @@ use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -27,6 +27,10 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
 use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_MOUNT_POINT;
+use windows_sys::Win32::System::Threading::{
+    CreateProcessW, GetExitCodeProcess, TerminateProcess, DETACHED_PROCESS, PROCESS_INFORMATION,
+    STARTUPINFOW,
+};
 
 const WIN32_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const WIN32_FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
@@ -81,6 +85,8 @@ enum Commands {
         path: PathBuf,
         #[arg(long)]
         duration_secs: u64,
+        #[arg(long)]
+        ready_file: Option<PathBuf>,
     },
 }
 
@@ -852,6 +858,109 @@ struct PendingDeleteProof {
     probe_reopen_os_error: u32,
 }
 
+struct DetachedChild {
+    process: OwnedHandle,
+    pid: u32,
+}
+
+fn quote_process_arg(text: &str) -> String {
+    // CommandLineToArgvW quoting, including correct treatment of trailing
+    // backslashes. Windows file names cannot contain a quote, but the generic
+    // quote escape is implemented anyway.
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in text.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.push_str(&"\\".repeat(backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                out.push_str(&"\\".repeat(backslashes));
+                backslashes = 0;
+                out.push(ch);
+            }
+        }
+    }
+    out.push_str(&"\\".repeat(backslashes * 2));
+    out.push('"');
+    out
+}
+
+fn spawn_detached_hold_open(
+    exe: &Path,
+    path: &Path,
+    duration_secs: u64,
+    ready_file: &Path,
+) -> Result<DetachedChild> {
+    let command_line_text = format!(
+        "{} hold-open {} --duration-secs {} --ready-file {}",
+        quote_process_arg(&exe.display().to_string()),
+        quote_process_arg(&path.display().to_string()),
+        duration_secs,
+        quote_process_arg(&ready_file.display().to_string())
+    );
+    let application = wide_null(exe.as_os_str());
+    let mut command_line: Vec<u16> = command_line_text.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    let mut process_info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    // Unsafe: the command line is mutable, NUL-terminated, and outlives the
+    // call. bInheritHandles is false so the helper cannot pin the caller's
+    // redirected stdout/stderr handles open. Returned handles are owned below.
+    let ok = unsafe {
+        CreateProcessW(
+            application.as_ptr(),
+            command_line.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            DETACHED_PROCESS,
+            std::ptr::null(),
+            std::ptr::null(),
+            &startup,
+            &mut process_info,
+        )
+    };
+    if ok == 0 {
+        return Err(os_error("CreateProcessW detached hold-open helper"));
+    }
+    unsafe {
+        CloseHandle(process_info.hThread);
+    }
+    Ok(DetachedChild {
+        process: OwnedHandle(process_info.hProcess),
+        pid: process_info.dwProcessId,
+    })
+}
+
+fn detached_child_exit_code(child: &DetachedChild) -> Result<Option<u32>> {
+    let mut code = 0u32;
+    // Unsafe: process handle is valid for the call and code is writable.
+    let ok = unsafe { GetExitCodeProcess(child.process.0, &mut code) };
+    if ok == 0 {
+        return Err(os_error("GetExitCodeProcess hold-open helper"));
+    }
+    if code == 259 {
+        Ok(None)
+    } else {
+        Ok(Some(code))
+    }
+}
+
+fn terminate_detached_child(child: &DetachedChild) -> Result<()> {
+    // Unsafe: this is only used on an error path for a helper owned by this
+    // seed invocation.
+    let ok = unsafe { TerminateProcess(child.process.0, 2) };
+    if ok == 0 {
+        return Err(os_error("TerminateProcess hold-open helper"));
+    }
+    Ok(())
+}
+
 fn mark_pending_delete(path: &Path) -> Result<PendingDeleteProof> {
     let wide = wide_null(wp(path).as_os_str());
     // Unsafe: the path is valid. FILE_SHARE_DELETE permits DeleteFileW to mark
@@ -952,25 +1061,38 @@ fn scenario_pending_delete(base: &Path, cfg: SeedConfig) -> Result<()> {
     }
 
     let exe = std::env::current_exe().context("locate current lab executable")?;
-    let mut child = Command::new(exe)
-        .arg("hold-open")
-        .arg(&path)
-        .arg("--duration-secs")
-        .arg(cfg.pending_hold_secs.to_string())
-        .stdout(Stdio::piped())
-        .spawn()
-        .context("spawn pending-delete hold-open helper")?;
-    let stdout = child.stdout.take().context("hold-open helper stdout pipe")?;
+    let ready_file = std::env::temp_dir().join(format!(
+        "lab-hold-open-{}-{}.json",
+        std::process::id(),
+        cfg.seed
+    ));
+    let _ = fs::remove_file(&ready_file);
+    let child = spawn_detached_hold_open(&exe, &path, cfg.pending_hold_secs, &ready_file)?;
+
     let mut line = String::new();
-    let bytes = BufReader::new(stdout).read_line(&mut line)?;
-    if bytes == 0 {
-        let status = child.wait().context("wait for failed hold-open helper")?;
-        bail!("hold-open helper produced no readiness line and exited with {status}");
+    for _ in 0..100 {
+        if ready_file.exists() {
+            line = fs::read_to_string(&ready_file).context("read hold-open readiness file")?;
+            break;
+        }
+        if let Some(status) = detached_child_exit_code(&child)? {
+            bail!("hold-open helper exited with code {status} before writing readiness");
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let _ = fs::remove_file(&ready_file);
+    if line.is_empty() {
+        if let Err(err) = terminate_detached_child(&child) {
+            eprintln!("lab: warning: failed to terminate timed-out hold-open helper: {err}");
+        }
+        bail!("timed out waiting for hold-open helper readiness");
     }
     let ready: serde_json::Value = serde_json::from_str(&line)
         .with_context(|| format!("parse hold-open readiness line: {line}"))?;
     if ready.get("status").and_then(|v| v.as_str()) != Some("ok") {
-        let _ = child.kill();
+        if let Err(err) = terminate_detached_child(&child) {
+            eprintln!("lab: warning: failed to terminate failed hold-open helper: {err}");
+        }
         bail!("hold-open helper failed readiness: {line}");
     }
     emit_event(
@@ -982,7 +1104,7 @@ fn scenario_pending_delete(base: &Path, cfg: SeedConfig) -> Result<()> {
         json!({
             "transient": false,
             "delete_pending_verified": true,
-            "holder_pid": child.id(),
+            "holder_pid": child.pid,
             "hold_secs": cfg.pending_hold_secs,
             "helper_event": ready,
             "note": "helper process remains alive for the requested duration; the object is deleted when it exits"
@@ -992,20 +1114,42 @@ fn scenario_pending_delete(base: &Path, cfg: SeedConfig) -> Result<()> {
     Ok(())
 }
 
-fn run_hold_open(path: PathBuf, duration_secs: u64) -> Result<()> {
+fn run_hold_open(path: PathBuf, duration_secs: u64, ready_file: Option<PathBuf>) -> Result<()> {
+    let result = run_hold_open_inner(&path, duration_secs, ready_file.clone());
+    if let Err(err) = &result {
+        if let Some(ready_file) = ready_file {
+            let failure = json!({
+                "op": "hold-open-ready",
+                "path": path.display().to_string(),
+                "status": "error",
+                "error": err.to_string(),
+                "duration_secs": duration_secs,
+            });
+            let _ = fs::write(&ready_file, format!("{failure}\n"));
+        }
+    }
+    result
+}
+
+fn run_hold_open_inner(path: &Path, duration_secs: u64, ready_file: Option<PathBuf>) -> Result<()> {
     if duration_secs == 0 {
         bail!("hold-open duration must be nonzero");
     }
-    fs::write(wp(&path), b"delete me while open").context("create hold-open pending-delete candidate")?;
-    let proof = mark_pending_delete(&path)?;
-    emit(json!({
+    fs::write(wp(path), b"delete me while open").context("create hold-open pending-delete candidate")?;
+    let proof = mark_pending_delete(path)?;
+    let ready = json!({
         "op": "hold-open-ready",
         "path": path.display().to_string(),
         "status": "ok",
         "delete_pending_verified": true,
         "probe_reopen_os_error": proof.probe_reopen_os_error,
         "duration_secs": duration_secs,
-    }));
+    });
+    if let Some(ready_file) = ready_file {
+        fs::write(&ready_file, format!("{ready}\n")).context("write hold-open readiness file")?;
+    } else {
+        emit(ready);
+    }
     thread::sleep(Duration::from_secs(duration_secs));
     drop(proof.handle);
     Ok(())
@@ -1209,7 +1353,8 @@ fn main() -> Result<()> {
         Commands::HoldOpen {
             path,
             duration_secs,
-        } => run_hold_open(path, duration_secs),
+            ready_file,
+        } => run_hold_open(path, duration_secs, ready_file),
     }
 }
 
