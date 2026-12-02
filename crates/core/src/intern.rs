@@ -162,6 +162,168 @@ impl Interner {
     /// `ascii_upcase_identity`: caller guarantees the volume's upcase table
     /// folds a-z exactly to A-Z (verified once at scan time against the
     /// real table), licensing the inline ascii fast path.
+    /// Case-insensitive substring scan directly over compressed ascii bytes:
+    /// no decode, no allocation. `needle` must be upcased pure ascii.
+    /// Anchor-skip on the first byte's two case variants, verify the rest
+    /// bytewise — the common case (no anchor byte present) is a single
+    /// vectorizable sweep.
+    fn contains_ci_ascii(hay: &[u8], needle_up: &[u16]) -> bool {
+        if needle_up.is_empty() {
+            return true;
+        }
+        if needle_up.len() > hay.len() {
+            return false;
+        }
+        if !needle_up.iter().all(|u| *u < 128) {
+            return false; // non-ascii needle: caller must use the slow path
+        }
+        let nb: Vec<u8> = needle_up.iter().map(|u| *u as u8).collect();
+        let a0 = nb[0];
+        let a0lo = if a0.is_ascii_uppercase() { a0 + 32 } else { a0 };
+        let mut pos = 0usize;
+        let end = hay.len() - nb.len();
+        while pos <= end {
+            // anchor scan: find next position matching either case of byte 0
+            let mut found = false;
+            while pos <= end {
+                let b = hay[pos];
+                if b == a0 || b == a0lo {
+                    found = true;
+                    break;
+                }
+                pos += 1;
+            }
+            if !found {
+                return false;
+            }
+            // verify remainder case-insensitively
+            let mut ok = true;
+            for (k, &nbv) in nb.iter().enumerate().skip(1) {
+                let hb = hay[pos + k];
+                let hb_up = if hb.is_ascii_lowercase() { hb - 32 } else { hb };
+                if hb_up != nbv {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                return true;
+            }
+            pos += 1;
+        }
+        false
+    }
+
+    /// Fast substring-only scan: when the predicate is exactly "contains
+    /// upcased ascii needle", compressed spans are searched in place with
+    /// zero decode. Returns None if the needle is not pure ascii (caller
+    /// falls back to the general path).
+    pub fn match_bitset_ascii_needle(&self, needle_up: &[u16]) -> Option<Vec<u64>> {
+        if !needle_up.iter().all(|u| *u < 128) {
+            return None;
+        }
+        let n = self.spans.len() as u32;
+        let nthreads = std::thread::available_parallelism()
+            .map(|t| t.get())
+            .unwrap_or(1)
+            .min(8);
+        if nthreads <= 1 || n < 100_000 {
+            return Some(self.scan_ascii_needle_range(0, n, needle_up, (n as usize + 63) / 64));
+        }
+        // disjoint id ranges per thread; partial bitsets OR-merge. This is
+        // the A2 homomorphism again: match sets are additive over partitions.
+        let words = (n as usize + 63) / 64;
+        let chunk = n.div_ceil(nthreads as u32);
+        let mut partials: Vec<Vec<u64>> = Vec::new();
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for t in 0..nthreads as u32 {
+                let start = t * chunk;
+                if start >= n {
+                    break;
+                }
+                let end = (start + chunk).min(n);
+                handles.push(s.spawn(move || self.scan_ascii_needle_range(start, end, needle_up, words)));
+            }
+            for h in handles {
+                partials.push(h.join().expect("interner scan thread panicked"));
+            }
+        });
+        let mut bits = vec![0u64; words];
+        for p in &partials {
+            for (i, w) in p.iter().enumerate() {
+                bits[i] |= w;
+            }
+        }
+        Some(bits)
+    }
+
+    fn scan_ascii_needle_range(
+        &self,
+        start_id: u32,
+        end_id: u32,
+        needle_up: &[u16],
+        words: usize,
+    ) -> Vec<u64> {
+        let mut bits = vec![0u64; words];
+        let mut scratch: Vec<u16> = Vec::with_capacity(64);
+        for id in start_id..end_id {
+            let (s, lf) = self.spans[id as usize];
+            let len = (lf & !COMPRESSED) as usize;
+            let start = s as usize;
+            let matched = if lf & COMPRESSED != 0 {
+                Self::contains_ci_ascii(&self.buf[start..start + len], needle_up)
+            } else {
+                // uncompressed minority: decode + upcase fast ascii fold.
+                // correct because the needle is pure ascii: a non-ascii name
+                // can only contain it at ascii positions, and ascii folding
+                // is identity-stable under the verified table license
+                self.write_units(id, &mut scratch);
+                let mut up: Vec<u8> = Vec::with_capacity(len);
+                let mut all_ascii = true;
+                for u in &scratch {
+                    if *u < 128 {
+                        up.push(if (*u as u8).is_ascii_lowercase() {
+                            (*u as u8) - 32
+                        } else {
+                            *u as u8
+                        });
+                    } else {
+                        all_ascii = false;
+                        break;
+                    }
+                }
+                // names containing non-ascii can still match iff the needle
+                // appears within an ascii run; conservative correct approach:
+                // compare per-position on the raw units
+                if all_ascii {
+                    Self::contains_ci_ascii(&up, needle_up)
+                } else {
+                    // mixed name: window-match over u16 units case-insensitively
+                    // for ascii bytes only (non-ascii units can't equal ascii)
+                    let n = needle_up.len();
+                    if n <= scratch.len() {
+                        (0..=scratch.len() - n).any(|p| {
+                            scratch[p..p + n].iter().zip(needle_up).all(|(u, nu)| {
+                                *u < 128 && {
+                                    let b = *u as u8;
+                                    let up_b = if b.is_ascii_lowercase() { b - 32 } else { b };
+                                    up_b as u16 == *nu
+                                }
+                            })
+                        })
+                    } else {
+                        false
+                    }
+                }
+            };
+            if matched {
+                bits[(id / 64) as usize] |= 1u64 << (id % 64);
+            }
+        }
+        bits
+    }
+
     pub fn match_bitset(
         &self,
         upcase: &dyn Fn(&[u16]) -> Vec<u16>,

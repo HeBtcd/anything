@@ -179,9 +179,20 @@ impl Index {
         ascii_fastpath: bool,
         limit: usize,
     ) -> (Vec<Hit>, usize) {
-        // phase 1: name-match bitset (skipped entirely when no name filters)
+        // phase 1: name-match bitset (skipped entirely when no name filters).
+        // substring-only queries with a pure-ascii needle use the in-place
+        // compressed-byte scan: zero decode of the majority-ascii corpus.
         let need_names = q.name_substring.is_some() || q.exts.is_some();
-        let bits = if need_names {
+        let ascii_needle_bits = if ascii_fastpath && q.exts.is_none() {
+            q.name_substring
+                .as_ref()
+                .and_then(|sub| self.names.match_bitset_ascii_needle(sub))
+        } else {
+            None
+        };
+        let bits = if let Some(b) = ascii_needle_bits {
+            b
+        } else if need_names {
             let sub = q.name_substring.clone();
             let exts = q.exts.clone();
             self.names.match_bitset(upcase, ascii_fastpath, &move |uname| {
@@ -209,55 +220,102 @@ impl Index {
             !need_names || (bits[(nid / 64) as usize] >> (nid % 64)) & 1 == 1
         };
 
-        // phase 2: integer-only scan of the dense node array
-        let mut matched: Vec<usize> = Vec::new();
-        let mut total = 0usize;
-        for (slot, node) in self.nodes_slice().iter().enumerate() {
-            if !node.flags.contains(NodeFlags::IN_USE) {
-                continue;
-            }
-            if node.flags.contains(NodeFlags::EXTENSION) {
-                continue;
-            }
-            let is_dir = node.flags.contains(NodeFlags::IS_DIR);
-            if is_dir && !q.dirs {
-                continue;
-            }
-            if !is_dir && !q.files {
-                continue;
-            }
-            if let Some(min) = q.size_min {
-                if node.size < min {
+        // phase 2: integer-only scan of the dense node array, parallel over
+        // contiguous chunks. Legality is the A2 homomorphism law: per-chunk
+        // match sets are independent and combined by ordered concatenation,
+        // counts add — no shared mutable state crosses threads.
+        let nodes = self.nodes_slice();
+        let nthreads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8);
+        let chunk_len = nodes.len().div_ceil(nthreads.max(1));
+        let scan_range = |start: usize, end: usize| -> (usize, Vec<usize>) {
+            let mut total = 0usize;
+            let mut matched: Vec<usize> = Vec::new();
+            for slot in start..end {
+                let node = &nodes[slot];
+                if !node.flags.contains(NodeFlags::IN_USE) {
                     continue;
                 }
-            }
-            if let Some(max) = q.size_max {
-                if node.size > max {
+                if node.flags.contains(NodeFlags::EXTENSION) {
                     continue;
                 }
-            }
-            if let Some(since) = q.modified_since {
-                if node.modified < since {
+                let is_dir = node.flags.contains(NodeFlags::IS_DIR);
+                if is_dir && !q.dirs {
                     continue;
                 }
-            }
-            if node.parent == crate::index::NO_LINK {
-                continue;
-            }
-            let mut any = name_matches(node.name);
-            if !any {
-                if let Some(extras) = self.extra_links_of(slot) {
-                    any = extras.iter().any(|l| name_matches(l.name));
+                if !is_dir && !q.files {
+                    continue;
+                }
+                if let Some(min) = q.size_min {
+                    if node.size < min {
+                        continue;
+                    }
+                }
+                if let Some(max) = q.size_max {
+                    if node.size > max {
+                        continue;
+                    }
+                }
+                if let Some(since) = q.modified_since {
+                    if node.modified < since {
+                        continue;
+                    }
+                }
+                if node.parent == crate::index::NO_LINK {
+                    continue;
+                }
+                let mut any = name_matches(node.name);
+                if !any {
+                    if let Some(extras) = self.extra_links_of(slot) {
+                        any = extras.iter().any(|l| name_matches(l.name));
+                    }
+                }
+                if !any {
+                    continue;
+                }
+                total += 1;
+                if matched.len() < limit {
+                    matched.push(slot);
                 }
             }
-            if !any {
-                continue;
+            (total, matched)
+        };
+
+        // small inputs: sequential avoids thread-spawn latency dominating
+        let (mut total, mut matched) = if nthreads <= 1 || nodes.len() < 200_000 {
+            scan_range(0, nodes.len())
+        } else {
+            let mut results: Vec<(usize, Vec<usize>)> = Vec::with_capacity(nthreads);
+            std::thread::scope(|s| {
+                let mut handles = Vec::new();
+                for t in 0..nthreads {
+                    let start = t * chunk_len;
+                    if start >= nodes.len() {
+                        break;
+                    }
+                    let end = (start + chunk_len).min(nodes.len());
+                    let scan = &scan_range;
+                    handles.push(s.spawn(move || scan(start, end)));
+                }
+                for h in handles {
+                    results.push(h.join().expect("scan thread panicked"));
+                }
+            });
+            // ordered concatenation: chunks are ascending in slot order, so
+            // concatenated-then-truncated equals sequential first-`limit`
+            let mut total = 0usize;
+            let mut matched: Vec<usize> = Vec::new();
+            for (t, m) in results {
+                total += t;
+                if matched.len() < limit {
+                    let room = limit - matched.len();
+                    matched.extend(m.iter().take(room));
+                }
             }
-            total += 1;
-            if matched.len() < limit {
-                matched.push(slot);
-            }
-        }
+            (total, matched)
+        };
 
         // phase 3: materialize + prefix + sort, same semantics as find
         let mut hits: Vec<(Vec<u16>, Hit)> = vec![];
