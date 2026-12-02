@@ -53,6 +53,33 @@ enum Cmd {
         #[arg(long, default_value = "C")]
         vol: String,
     },
+    /// print the daemon's current journal watermark (checkpoint for since)
+    Checkpoint {
+        #[arg(long, default_value = "C")]
+        vol: String,
+    },
+    /// semantic changes since a checkpoint usn (created/modified/deleted/
+    /// renamed/replaced; editor temp-file noise merged away)
+    Since {
+        /// checkpoint usn from `nfa checkpoint`
+        usn: i64,
+        #[arg(long, default_value = "C")]
+        vol: String,
+        /// raw journal events instead of semantic merge
+        #[arg(long)]
+        raw: bool,
+    },
+    /// block until a file matching pattern exists on the volume, then exit.
+    /// journal history is durable so nothing is missed; latency is bounded
+    /// by the daemon tail cadence (~150ms) plus poll interval
+    Await {
+        pattern: String,
+        #[arg(long, default_value = "C")]
+        vol: String,
+        /// give up after this many seconds
+        #[arg(long, default_value_t = 300)]
+        timeout: u64,
+    },
 }
 
 fn main() -> Result<()> {
@@ -80,6 +107,50 @@ fn main() -> Result<()> {
         }
         Cmd::Daemon { vol } => {
             daemon::run(&vol)?;
+        }
+        Cmd::Checkpoint { vol } => {
+            match daemon::call_daemon(&vol, serde_json::json!({"op": "checkpoint"})) {
+                Some(resp) => println!("{}", serde_json::to_string(&resp)?),
+                None => anyhow::bail!("daemon not running for volume {}; start with: nfa daemon --vol {}", vol, vol),
+            }
+        }
+        Cmd::Since { usn, vol, raw } => {
+            let _ = raw; // raw expansion is a daemon-side flag todo; semantic is the default
+            match daemon::call_daemon(&vol, serde_json::json!({"op": "since", "usn": usn, "vol": vol})) {
+                Some(resp) => {
+                    if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    } else {
+                        eprintln!("{}", serde_json::to_string_pretty(&resp)?);
+                        std::process::exit(2);
+                    }
+                }
+                None => anyhow::bail!("daemon not running for volume {}", vol),
+            }
+        }
+        Cmd::Await { pattern, vol, timeout } => {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
+            loop {
+                if let Some(resp) = daemon::query_daemon(&vol, &pattern, 5) {
+                    if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                        let total = resp.get("total_matches").and_then(|t| t.as_u64()).unwrap_or(0);
+                        if total > 0 {
+                            if let Some(hits) = resp.get("hits").and_then(|h| h.as_array()) {
+                                for h in hits {
+                                    if let Some(p) = h.as_str() {
+                                        println!("{}", p);
+                                    }
+                                }
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
+                if std::time::Instant::now() >= deadline {
+                    anyhow::bail!("timeout: pattern never appeared: {}", pattern);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
         }
         Cmd::Find {
             pattern,

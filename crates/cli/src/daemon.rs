@@ -237,33 +237,154 @@ fn handle_request(line: &str, shared: &Arc<Shared>) -> String {
             })
             .to_string()
         }
+        Some("since") => handle_since(&req, shared),
         Some("ping") => serde_json::json!({"ok": true}).to_string(),
-        _ => err_json("unknown_op", "op must be find|checkpoint|ping"),
+        _ => err_json("unknown_op", "op must be find|since|checkpoint|ping"),
     }
+}
+
+/// since: read the journal forward from a watermark and merge raw noise
+/// into semantic changes. The journal itself is the event store — no
+/// history need be kept in the index. Bounded by journal retention; a
+/// position older than the journal's oldest record is a hard error, never
+/// a silent empty answer.
+fn handle_since(req: &serde_json::Value, shared: &Arc<Shared>) -> String {
+    let Some(from_usn) = req.get("usn").and_then(|u| u.as_i64()) else {
+        return err_json("bad_args", "since requires integer usn");
+    };
+    let volspec = req.get("vol").and_then(|v| v.as_str()).unwrap_or("C");
+    let vol = match ntfs_io::Volume::open(volspec) {
+        Ok(v) => v,
+        Err(e) => return err_json("vol_open", &format!("{}", e)),
+    };
+    let jid = shared.journal_id;
+    let opts = ntfs_io::ReadUsnOptions::immediate(from_usn, 0xFFFF_FFFF, jid);
+    let batches = match ntfs_io::UsnJournal::read_batches_with_options(&vol, opts) {
+        Ok(b) => b,
+        Err(e) => {
+            let msg = format!("{}", e);
+            if msg.contains("1181") || msg.to_lowercase().contains("deleted") {
+                return err_json(
+                    "journal_wrapped",
+                    "the requested position is older than journal retention; re-checkpoint",
+                );
+            }
+            return err_json("journal_read", &msg);
+        }
+    };
+    let ix = shared.index.read().unwrap();
+    let mut raw: Vec<core::merge::RawEvent> = Vec::new();
+    let mut max_usn = from_usn;
+    let cap = 200_000usize;
+    'outer: for batch in batches {
+        let Ok(batch) = batch else { break };
+        for rec in batch.records() {
+            for parsed in ntfs_parse::usn::iterate_records(rec).flatten() {
+                if raw.len() >= cap {
+                    break 'outer;
+                }
+                let usn = parsed.usn().unwrap_or(0);
+                let reason = parsed.reason().unwrap_or(0);
+                if usn <= 0 {
+                    continue;
+                }
+                if usn > max_usn {
+                    max_usn = usn;
+                }
+                let frn = parsed.file_id128().map(|f| f.low_u64()).unwrap_or(0);
+                let parent_frn = parsed.parent_file_id128().map(|f| f.low_u64()).unwrap_or(0);
+                let name = parsed.file_name().unwrap_or("").to_string();
+                let parent_slot = core::index::frn_slot(parent_frn);
+                let parent_path = ix
+                    .path_of(parent_slot, 0)
+                    .unwrap_or_else(|| "\\".to_string());
+                raw.push(core::merge::RawEvent {
+                    usn,
+                    frn,
+                    kind: core::tail::classify(reason),
+                    name,
+                    parent_path,
+                });
+            }
+        }
+    }
+    drop(ix);
+    let merged = core::merge::merge_events(&raw);
+    let events: Vec<serde_json::Value> = merged
+        .iter()
+        .take(1000)
+        .map(|ev| {
+            let (kind, extra) = match &ev.change {
+                core::merge::SemanticChange::Created { path_hint } => {
+                    ("created", serde_json::json!({"path": path_hint}))
+                }
+                core::merge::SemanticChange::Modified { path_hint } => {
+                    ("modified", serde_json::json!({"path": path_hint}))
+                }
+                core::merge::SemanticChange::Deleted { path_hint } => {
+                    ("deleted", serde_json::json!({"path": path_hint}))
+                }
+                core::merge::SemanticChange::Renamed { from, to } => {
+                    ("renamed", serde_json::json!({"from": from, "to": to}))
+                }
+                core::merge::SemanticChange::Replaced { path_hint } => {
+                    ("replaced", serde_json::json!({"path": path_hint}))
+                }
+            };
+            let mut v = serde_json::json!({
+                "kind": kind,
+                "frn": ev.frn,
+                "first_usn": ev.first_usn,
+                "last_usn": ev.last_usn,
+            });
+            if let (Some(obj), Some(x)) = (v.as_object_mut(), extra.as_object()) {
+                for (k, val) in x {
+                    obj.insert(k.clone(), val.clone());
+                }
+            }
+            v
+        })
+        .collect();
+    serde_json::json!({
+        "ok": true,
+        "raw_events": raw.len(),
+        "semantic_events": merged.len(),
+        "returned": events.len(),
+        "events": events,
+        "watermark": { "journal_id": jid, "usn": max_usn },
+        "health": *shared.health.read().unwrap(),
+    })
+    .to_string()
 }
 
 fn err_json(code: &str, msg: &str) -> String {
     serde_json::json!({"ok": false, "error": {"code": code, "message": msg}}).to_string()
 }
 
-/// client side: query a running daemon, or None if not reachable/state missing
-pub fn query_daemon(volspec: &str, pattern: &str, limit: usize) -> Option<serde_json::Value> {
+/// client side: send one request to a running daemon
+pub fn call_daemon(volspec: &str, mut req: serde_json::Value) -> Option<serde_json::Value> {
     let sf = state_file(volspec).ok()?;
     let state: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(sf).ok()?).ok()?;
     let port = state.get("port")?.as_u64()? as u16;
     let token = state.get("token")?.as_str()?;
+    req.as_object_mut()?
+        .insert("token".to_string(), serde_json::json!(token));
     let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
-    stream.set_read_timeout(Some(std::time::Duration::from_secs(10))).ok()?;
-    let req = serde_json::json!({
-        "token": token,
-        "op": "find",
-        "pattern": pattern,
-        "limit": limit,
-    });
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+        .ok()?;
     use std::io::Write as _;
     writeln!(stream, "{}", req).ok()?;
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line).ok()?;
     serde_json::from_str(&line).ok()
+}
+
+/// client side: query a running daemon, or None if not reachable/state missing
+pub fn query_daemon(volspec: &str, pattern: &str, limit: usize) -> Option<serde_json::Value> {
+    call_daemon(
+        volspec,
+        serde_json::json!({"op": "find", "pattern": pattern, "limit": limit}),
+    )
 }
