@@ -40,7 +40,7 @@ pub use file_record::{
     UPDATE_SEQUENCE_STRIDE,
 };
 pub use time::{
-    filetime_to_ntfs_time, ntfs_time_to_filetime, ntfs_time_to_unix_nanos,
-    ntfs_time_to_unix_parts, unix_nanos_to_ntfs_time, NTFS_UNIX_EPOCH_DIFFERENCE,
+    filetime_to_ntfs_time, ntfs_time_to_filetime, ntfs_time_to_unix_nanos, ntfs_time_to_unix_parts,
+    unix_nanos_to_ntfs_time, NTFS_UNIX_EPOCH_DIFFERENCE,
 };
 pub use upcase::{upcase, UpCaseTable, UPCASE_BYTE_LEN, UPCASE_ENTRY_COUNT};

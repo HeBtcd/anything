@@ -5,6 +5,8 @@ edition.workspace = true
 
 [dependencies]
 serde.workspace = true
+ntfs-parse = { path = "../ntfs-parse" }
+ntfs-io = { path = "../ntfs-io" }
 
 [dev-dependencies]
 proptest.workspace = true

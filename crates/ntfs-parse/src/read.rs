@@ -41,7 +41,6 @@ pub(crate) fn i64_at(data: &[u8], offset: usize, context: &'static str) -> Resul
     Ok(u64_at(data, offset, context)? as i64)
 }
 
-
 pub(crate) fn utf16_units(bytes: &[u8]) -> Result<Vec<u16>> {
     if !bytes.len().is_multiple_of(2) {
         return Err(ParseError::InvalidAttributePayload(

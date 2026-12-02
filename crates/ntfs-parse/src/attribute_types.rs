@@ -1,5 +1,7 @@
 use crate::error::{ParseError, Result};
-use crate::file_record::{attributes, Attribute, AttributeForm, AttributeType, FileRecord, FileReference};
+use crate::file_record::{
+    attributes, Attribute, AttributeForm, AttributeType, FileRecord, FileReference,
+};
 use crate::read::{i64_at, lossy_utf16, slice, u16_at, u32_at, u64_at, utf16_units};
 
 /// Correct ntifs.h constants. Note: the workspace CONTRACTS.md prose reverses
@@ -42,7 +44,11 @@ pub fn parse_standard_information(value: &[u8]) -> Result<StandardInformation> {
         access_time: i64_at(value, 0x18, "standard information access time")?,
         file_attributes: u32_at(value, 0x20, "standard information file attributes")?,
         maximum_versions: if value.len() >= 0x28 {
-            Some(u32_at(value, 0x24, "standard information maximum versions")?)
+            Some(u32_at(
+                value,
+                0x24,
+                "standard information maximum versions",
+            )?)
         } else {
             None
         },
@@ -155,10 +161,14 @@ pub fn parse_file_name(value: &[u8]) -> Result<FileNameAttribute> {
     }
     let name_length_chars = *slice(value, 0x40, 1, "$FILE_NAME name length")?
         .first()
-        .ok_or(ParseError::InvalidAttributePayload("missing $FILE_NAME name length"))?;
+        .ok_or(ParseError::InvalidAttributePayload(
+            "missing $FILE_NAME name length",
+        ))?;
     let namespace_raw = *slice(value, 0x41, 1, "$FILE_NAME namespace")?
         .first()
-        .ok_or(ParseError::InvalidAttributePayload("missing $FILE_NAME namespace"))?;
+        .ok_or(ParseError::InvalidAttributePayload(
+            "missing $FILE_NAME namespace",
+        ))?;
     let byte_len = usize::from(name_length_chars)
         .checked_mul(2)
         .ok_or(ParseError::IntegerOverflow("$FILE_NAME byte length"))?;
@@ -214,7 +224,10 @@ pub fn parse_attribute_list_entries(value: &[u8]) -> Result<Vec<AttributeListEnt
     while pos < value.len() {
         let remaining = value.len() - pos;
         if remaining < 6 {
-            if value.get(pos..).is_some_and(|tail| tail.iter().all(|b| *b == 0)) {
+            if value
+                .get(pos..)
+                .is_some_and(|tail| tail.iter().all(|b| *b == 0))
+            {
                 break;
             }
             return Err(ParseError::Truncated {
@@ -245,20 +258,29 @@ pub fn parse_attribute_list_entries(value: &[u8]) -> Result<Vec<AttributeListEnt
         let type_code = u32_at(entry, 0, "$ATTRIBUTE_LIST type")?;
         let name_length_chars = *slice(entry, 6, 1, "$ATTRIBUTE_LIST name length")?
             .first()
-            .ok_or(ParseError::InvalidAttributePayload("missing attribute-list name length"))?;
+            .ok_or(ParseError::InvalidAttributePayload(
+                "missing attribute-list name length",
+            ))?;
         let name_offset = *slice(entry, 7, 1, "$ATTRIBUTE_LIST name offset")?
             .first()
-            .ok_or(ParseError::InvalidAttributePayload("missing attribute-list name offset"))?;
+            .ok_or(ParseError::InvalidAttributePayload(
+                "missing attribute-list name offset",
+            ))?;
         let name_units = if name_length_chars == 0 {
             Vec::new()
         } else {
-            let byte_len = usize::from(name_length_chars)
-                .checked_mul(2)
-                .ok_or(ParseError::IntegerOverflow("$ATTRIBUTE_LIST name byte length"))?;
-            let name_bytes = slice(entry, usize::from(name_offset), byte_len, "$ATTRIBUTE_LIST name")
-                .map_err(|_| ParseError::InvalidAttributePayload(
-                    "$ATTRIBUTE_LIST entry name outside entry",
-                ))?;
+            let byte_len = usize::from(name_length_chars).checked_mul(2).ok_or(
+                ParseError::IntegerOverflow("$ATTRIBUTE_LIST name byte length"),
+            )?;
+            let name_bytes = slice(
+                entry,
+                usize::from(name_offset),
+                byte_len,
+                "$ATTRIBUTE_LIST name",
+            )
+            .map_err(|_| {
+                ParseError::InvalidAttributePayload("$ATTRIBUTE_LIST entry name outside entry")
+            })?;
             utf16_units(name_bytes)?
         };
         entries.push(AttributeListEntry {
@@ -296,7 +318,9 @@ pub struct DataAttribute<'a> {
 
 #[derive(Debug, Clone)]
 pub enum DataAttributeForm<'a> {
-    Resident { value: &'a [u8] },
+    Resident {
+        value: &'a [u8],
+    },
     NonResident {
         lowest_vcn: u64,
         highest_vcn: u64,
@@ -469,9 +493,11 @@ impl<'a> Attribute<'a> {
         if self.attribute_type != AttributeType::StandardInformation {
             return Ok(None);
         }
-        let value = self.resident_value().ok_or(ParseError::InvalidAttributePayload(
-            "$STANDARD_INFORMATION is unexpectedly non-resident",
-        ))?;
+        let value = self
+            .resident_value()
+            .ok_or(ParseError::InvalidAttributePayload(
+                "$STANDARD_INFORMATION is unexpectedly non-resident",
+            ))?;
         parse_standard_information(value).map(Some)
     }
 
@@ -479,9 +505,11 @@ impl<'a> Attribute<'a> {
         if self.attribute_type != AttributeType::FileName {
             return Ok(None);
         }
-        let value = self.resident_value().ok_or(ParseError::InvalidAttributePayload(
-            "$FILE_NAME is unexpectedly non-resident",
-        ))?;
+        let value = self
+            .resident_value()
+            .ok_or(ParseError::InvalidAttributePayload(
+                "$FILE_NAME is unexpectedly non-resident",
+            ))?;
         parse_file_name(value).map(Some)
     }
 
@@ -493,9 +521,11 @@ impl<'a> Attribute<'a> {
             AttributeForm::Resident(resident) => parse_attribute_list_entries(resident.value)
                 .map(AttributeListPayload::Resident)
                 .map(Some),
-            AttributeForm::NonResident(nonresident) => Ok(Some(AttributeListPayload::NonResident {
-                data_runs: nonresident.data_runs,
-            })),
+            AttributeForm::NonResident(nonresident) => {
+                Ok(Some(AttributeListPayload::NonResident {
+                    data_runs: nonresident.data_runs,
+                }))
+            }
         }
     }
 
@@ -527,9 +557,11 @@ impl<'a> Attribute<'a> {
         if self.attribute_type != AttributeType::ReparsePoint {
             return Ok(None);
         }
-        let value = self.resident_value().ok_or(ParseError::InvalidAttributePayload(
-            "$REPARSE_POINT is unexpectedly non-resident",
-        ))?;
+        let value = self
+            .resident_value()
+            .ok_or(ParseError::InvalidAttributePayload(
+                "$REPARSE_POINT is unexpectedly non-resident",
+            ))?;
         parse_reparse_point(value).map(Some)
     }
 }

@@ -150,24 +150,8 @@ fn valid_file_record() -> Vec<u8> {
     pos = push_resident_attribute(&mut buf, pos, 0x30, 2, &file_name_payload("test.txt", 1, 5));
     pos = push_resident_attribute(&mut buf, pos, 0x30, 3, &file_name_payload("TEST.TXT", 2, 5));
     pos = push_resident_attribute(&mut buf, pos, 0x80, 4, &[1, 2, 3, 4, 5]);
-    pos = push_nonresident_attribute(
-        &mut buf,
-        pos,
-        0x80,
-        5,
-        Some("strm"),
-        &[0x11, 1, 7, 0],
-        5,
-    );
-    pos = push_nonresident_attribute(
-        &mut buf,
-        pos,
-        0x20,
-        6,
-        None,
-        &[0x11, 1, 9, 0],
-        4096,
-    );
+    pos = push_nonresident_attribute(&mut buf, pos, 0x80, 5, Some("strm"), &[0x11, 1, 7, 0], 5);
+    pos = push_nonresident_attribute(&mut buf, pos, 0x20, 6, None, &[0x11, 1, 9, 0], 4096);
     put_u32(&mut buf, pos, 0xffff_ffff);
     let used = pos + 4;
 
@@ -225,12 +209,21 @@ fn file_record_valid_fixture_decodes_exactly() {
     assert!(!rec.is_dir());
     assert!(rec.base_frn.is_none());
     assert_eq!(rec.record_number, Some(42));
-    assert_eq!(rec.fixup_statuses, vec![SectorFixupStatus::Valid, SectorFixupStatus::Valid]);
+    assert_eq!(
+        rec.fixup_statuses,
+        vec![SectorFixupStatus::Valid, SectorFixupStatus::Valid]
+    );
     assert_eq!(rec.fixup_stride, 512);
 
     let mut batched = raw.clone();
     batched.extend_from_slice(&[0xaa; 1024]);
-    assert_eq!(FileRecord::parse(&batched, true).expect("batched first record").data().len(), 1024);
+    assert_eq!(
+        FileRecord::parse(&batched, true)
+            .expect("batched first record")
+            .data()
+            .len(),
+        1024
+    );
 
     let attrs = attributes(&rec).expect("attributes");
     assert_eq!(attrs.len(), 6);
@@ -257,7 +250,10 @@ fn file_record_valid_fixture_decodes_exactly() {
     let data = ntfs_parse::data_attributes(&rec).expect("data attrs");
     assert_eq!(data.len(), 2);
     assert_eq!(ntfs_parse::unnamed_data_size(&rec).expect("size"), Some(5));
-    let named = data.iter().find(|d| d.name.as_deref() == Some("strm")).expect("named stream");
+    let named = data
+        .iter()
+        .find(|d| d.name.as_deref() == Some("strm"))
+        .expect("named stream");
     match &named.form {
         ntfs_parse::attribute_types::DataAttributeForm::NonResident {
             allocated_size,
@@ -309,7 +305,10 @@ fn file_record_4096_uses_fixed_512_byte_fixup_stride() {
     let rec = FileRecord::parse(&buf, true).expect("4096 record");
     assert_eq!(rec.data().len(), 4096);
     assert_eq!(rec.fixup_statuses.len(), 8);
-    assert!(rec.fixup_statuses.iter().all(|s| *s == SectorFixupStatus::Valid));
+    assert!(rec
+        .fixup_statuses
+        .iter()
+        .all(|s| *s == SectorFixupStatus::Valid));
 }
 
 #[test]
@@ -366,7 +365,10 @@ fn malformed_attribute_lengths_are_terminal_errors_not_loops() {
         // Attribute type is at 0x38; total attribute length is at 0x3c.
         put_u32(&mut fixed, 0x3c, attr_len);
         let rec = FileRecord::parse(&fixed, false).expect("parse without fixups");
-        assert!(attributes(&rec).is_err(), "length {attr_len} unexpectedly accepted");
+        assert!(
+            attributes(&rec).is_err(),
+            "length {attr_len} unexpectedly accepted"
+        );
     }
 
     // Self-referential/overlapping resident value: offset points back into the
@@ -434,7 +436,10 @@ fn boot_sector_parses_signed_record_size_encodings() {
 
     let mut invalid = valid_boot_sector();
     invalid[3..11].copy_from_slice(b"MSDOS5.0");
-    assert!(matches!(BootSector::parse(&invalid), Err(ParseError::InvalidOemId)));
+    assert!(matches!(
+        BootSector::parse(&invalid),
+        Err(ParseError::InvalidOemId)
+    ));
 
     let mut invalid = valid_boot_sector();
     put_u16(&mut invalid, 0x0b, 513);
@@ -456,10 +461,14 @@ fn deterministic_boot_mutation_and_truncation_harness_never_panics() {
     let seed = valid_boot_sector();
     let mut state = 0x243f_6a88_85a3_08d3u64;
     for _ in 0..2000 {
-        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         let mut input = seed.clone();
         for _ in 0..=(state % 3) {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let index = (state as usize) % input.len();
             input[index] ^= (state >> 24) as u8;
         }
@@ -493,9 +502,18 @@ fn data_runs_decode_sparse_negative_and_boundaries() {
 
     assert!(data_runs::decode(&[0x1f, 0xaa]).is_err());
     assert!(data_runs::decode(&[]).is_err());
-    assert!(data_runs::decode(&[0x01, 0x01]).is_err(), "missing terminator");
-    assert!(data_runs::decode(&[0x01, 0x00, 0x00]).is_err(), "zero length");
-    assert!(data_runs::decode(&[0x11, 0x01, 0xff, 0x00]).is_err(), "negative first LCN");
+    assert!(
+        data_runs::decode(&[0x01, 0x01]).is_err(),
+        "missing terminator"
+    );
+    assert!(
+        data_runs::decode(&[0x01, 0x00, 0x00]).is_err(),
+        "zero length"
+    );
+    assert!(
+        data_runs::decode(&[0x11, 0x01, 0xff, 0x00]).is_err(),
+        "negative first LCN"
+    );
 
     // Two non-sparse extents overlap physically: [10,14) and [9,13).
     assert!(data_runs::decode(&[0x11, 4, 10, 0x11, 4, 0xff, 0]).is_err());
@@ -608,7 +626,10 @@ fn usn_v2_v3_v4_and_unknown_versions_decode() {
     assert!(iter.next().is_none());
 
     let v3 = usn_v3_fixture();
-    let record = usn::iterate_records(&v3).next().expect("one").expect("valid");
+    let record = usn::iterate_records(&v3)
+        .next()
+        .expect("one")
+        .expect("valid");
     match record {
         Record::V3(r) => {
             assert_eq!(r.file_reference_number.high_u64(), 0x1122_3344_5566_7788);
@@ -620,7 +641,10 @@ fn usn_v2_v3_v4_and_unknown_versions_decode() {
     }
 
     let v4 = usn_v4_fixture();
-    let record = usn::iterate_records(&v4).next().expect("one").expect("valid");
+    let record = usn::iterate_records(&v4)
+        .next()
+        .expect("one")
+        .expect("valid");
     match record {
         Record::V4(r) => {
             assert_eq!(r.usn, 44);
@@ -634,7 +658,10 @@ fn usn_v2_v3_v4_and_unknown_versions_decode() {
     let mut unknown = vec![0u8; 8];
     put_u32(&mut unknown, 0, 8);
     put_u16(&mut unknown, 4, 9);
-    let record = usn::iterate_records(&unknown).next().expect("one").expect("valid");
+    let record = usn::iterate_records(&unknown)
+        .next()
+        .expect("one")
+        .expect("valid");
     assert!(matches!(record, Record::Unsupported(_)));
 }
 
@@ -659,7 +686,10 @@ fn usn_padding_fsctl_prefix_and_truncation_behavior() {
     let mut parsed = usn::parse_read_output(&fsctl).expect("read output");
     assert_eq!(parsed.next_usn, 0x7788);
     assert!(parsed.records.next().expect("record").is_ok());
-    assert!(usn::iterate(&fsctl).next().expect("heuristic record").is_ok());
+    assert!(usn::iterate(&fsctl)
+        .next()
+        .expect("heuristic record")
+        .is_ok());
 
     for end in 0..record.len() {
         for item in usn::iterate_records(&record[..end]) {
@@ -673,10 +703,14 @@ fn deterministic_usn_mutation_harness_never_panics() {
     let seed = usn_v2_fixture();
     let mut state = 0xfeed_face_cafe_beefu64;
     for _ in 0..3000 {
-        state = state.wrapping_mul(2862933555777941757).wrapping_add(3037000493);
+        state = state
+            .wrapping_mul(2862933555777941757)
+            .wrapping_add(3037000493);
         let mut input = seed.clone();
         for _ in 0..=(state % 4) {
-            state = state.wrapping_mul(2862933555777941757).wrapping_add(3037000493);
+            state = state
+                .wrapping_mul(2862933555777941757)
+                .wrapping_add(3037000493);
             let index = (state as usize) % input.len();
             input[index] ^= (state >> 16) as u8;
         }
@@ -732,14 +766,24 @@ fn reparse_value(tag: u32, substitute: &str, print: &str, symlink: bool) -> Vec<
 
 #[test]
 fn reparse_mountpoint_and_symlink_targets_decode() {
-    let junction = reparse_value(IO_REPARSE_TAG_MOUNT_POINT, "\\??\\C:\\target", "C:\\target", false);
+    let junction = reparse_value(
+        IO_REPARSE_TAG_MOUNT_POINT,
+        "\\??\\C:\\target",
+        "C:\\target",
+        false,
+    );
     let parsed = parse_reparse_point(&junction).expect("junction");
     let target = parsed.target.expect("target");
     assert_eq!(target.substitute_name, "\\??\\C:\\target");
     assert_eq!(target.print_name, "C:\\target");
     assert_eq!(target.target(), "C:\\target");
 
-    let symlink = reparse_value(IO_REPARSE_TAG_SYMLINK, "\\??\\D:\\linktarget", "D:\\linktarget", true);
+    let symlink = reparse_value(
+        IO_REPARSE_TAG_SYMLINK,
+        "\\??\\D:\\linktarget",
+        "D:\\linktarget",
+        true,
+    );
     let parsed = parse_reparse_point(&symlink).expect("symlink");
     let target = parsed.target.expect("target");
     assert_eq!(target.flags, Some(1));
@@ -752,9 +796,16 @@ fn upcase_table_is_exact_utf16_code_unit_mapping() {
     for index in 0..65_536usize {
         put_u16(&mut bytes, index * 2, index as u16);
     }
-    put_u16(&mut bytes, usize::from(u16::from(b'a')) * 2, u16::from(b'A'));
+    put_u16(
+        &mut bytes,
+        usize::from(u16::from(b'a')) * 2,
+        u16::from(b'A'),
+    );
     let table = UpCaseTable::parse(&bytes).expect("upcase");
-    assert_eq!(upcase(&table, "aAz"), vec![u16::from(b'A'), u16::from(b'A'), u16::from(b'z')]);
+    assert_eq!(
+        upcase(&table, "aAz"),
+        vec![u16::from(b'A'), u16::from(b'A'), u16::from(b'z')]
+    );
     assert!(UpCaseTable::parse(&bytes[..UPCASE_BYTE_LEN - 1]).is_err());
 }
 
@@ -764,7 +815,10 @@ fn time_helpers_round_trip() {
     assert_eq!(ntfs_parse::ntfs_time_to_filetime(123), 123);
     let ntfs = (ntfs_parse::NTFS_UNIX_EPOCH_DIFFERENCE + 10_000_000) as i64;
     assert_eq!(ntfs_parse::ntfs_time_to_unix_parts(ntfs), Some((1, 0)));
-    assert_eq!(ntfs_parse::unix_nanos_to_ntfs_time(1_000_000_000), Some(ntfs));
+    assert_eq!(
+        ntfs_parse::unix_nanos_to_ntfs_time(1_000_000_000),
+        Some(ntfs)
+    );
 }
 
 #[test]

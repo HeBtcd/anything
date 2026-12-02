@@ -53,13 +53,17 @@ pub fn parse_all(data: &[u8]) -> usize {
                             crate::attribute_types::AttributeListPayload::Resident(entries) => {
                                 decoded = decoded.saturating_add(entries.len());
                             }
-                            crate::attribute_types::AttributeListPayload::NonResident { data_runs } => {
+                            crate::attribute_types::AttributeListPayload::NonResident {
+                                data_runs,
+                            } => {
                                 decoded = decoded.saturating_add(data_runs.len());
                             }
                         }
                     }
                     if let Ok(Some(value)) = attr.data_attribute() {
-                        decoded = decoded.saturating_add(usize::try_from(value.authoritative_size()).unwrap_or(usize::MAX));
+                        decoded = decoded.saturating_add(
+                            usize::try_from(value.authoritative_size()).unwrap_or(usize::MAX),
+                        );
                     }
                     if let Ok(Some(value)) = attr.reparse_point() {
                         decoded = decoded.saturating_add(value.data.len());

@@ -31,16 +31,17 @@ impl UpCaseTable {
     /// Map one UTF-16 code unit. The table itself is authoritative; this
     /// function deliberately performs no locale or Unicode fallback.
     pub fn map_unit(&self, unit: u16) -> u16 {
-        self.entries
-            .get(usize::from(unit))
-            .copied()
-            .unwrap_or(unit)
+        self.entries.get(usize::from(unit)).copied().unwrap_or(unit)
     }
 
     /// Upcase a slice of UTF-16 code units code-unit by code-unit. This is the
     /// correct operation for NTFS names, including surrogate code units.
     pub fn upcase_units(&self, units: &[u16]) -> Vec<u16> {
-        units.iter().copied().map(|unit| self.map_unit(unit)).collect()
+        units
+            .iter()
+            .copied()
+            .map(|unit| self.map_unit(unit))
+            .collect()
     }
 
     pub fn entries(&self) -> &[u16] {

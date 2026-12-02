@@ -351,9 +351,7 @@ impl<'a> UsnRecordIter<'a> {
     }
 
     fn advance_after_record(&mut self, record_len: usize) {
-        let padded_len = record_len
-            .checked_add(7)
-            .map(|n| n & !7usize);
+        let padded_len = record_len.checked_add(7).map(|n| n & !7usize);
         let Some(padded_len) = padded_len else {
             self.pending_error = Some(ParseError::IntegerOverflow("USN aligned record length"));
             return;
@@ -449,9 +447,27 @@ fn parse_record<'a>(raw: &'a [u8], absolute_offset: usize) -> Result<Record<'a>>
     let major_version = u16_at(raw, 4, "USN major version")?;
     let minor_version = u16_at(raw, 6, "USN minor version")?;
     match major_version {
-        2 => parse_v2(raw, record_length, major_version, minor_version, absolute_offset),
-        3 => parse_v3(raw, record_length, major_version, minor_version, absolute_offset),
-        4 => parse_v4(raw, record_length, major_version, minor_version, absolute_offset),
+        2 => parse_v2(
+            raw,
+            record_length,
+            major_version,
+            minor_version,
+            absolute_offset,
+        ),
+        3 => parse_v3(
+            raw,
+            record_length,
+            major_version,
+            minor_version,
+            absolute_offset,
+        ),
+        4 => parse_v4(
+            raw,
+            record_length,
+            major_version,
+            minor_version,
+            absolute_offset,
+        ),
         _ => Ok(Record::Unsupported(UnsupportedUsnRecord {
             record_length,
             major_version,
@@ -607,9 +623,13 @@ fn parse_v4<'a>(
         extents_end = end;
         for index in 0..count {
             let extent_offset = 0x40usize
-                .checked_add(index.checked_mul(stride).ok_or(ParseError::IntegerOverflow(
-                    "USN V4 extent offset multiplication",
-                ))?)
+                .checked_add(
+                    index
+                        .checked_mul(stride)
+                        .ok_or(ParseError::IntegerOverflow(
+                            "USN V4 extent offset multiplication",
+                        ))?,
+                )
                 .ok_or(ParseError::IntegerOverflow("USN V4 extent offset"))?;
             extents.push(UsnRecordExtent {
                 offset: i64_at(raw, extent_offset, "USN V4 extent offset")?,
@@ -681,12 +701,11 @@ fn parse_name(
             reason: "filename overlaps fixed record header",
         });
     }
-    let bytes = slice(raw, offset, byte_len, "USN filename").map_err(|_| {
-        ParseError::InvalidUsnRecord {
+    let bytes =
+        slice(raw, offset, byte_len, "USN filename").map_err(|_| ParseError::InvalidUsnRecord {
             offset: absolute_offset,
             reason: "filename extends beyond record length",
-        }
-    })?;
+        })?;
     utf16_units(bytes).map_err(|_| ParseError::InvalidUsnRecord {
         offset: absolute_offset,
         reason: "filename byte length is odd",

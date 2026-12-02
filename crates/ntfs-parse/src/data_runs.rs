@@ -63,15 +63,18 @@ pub fn decode(input: &[u8]) -> Result<Vec<DataRun>> {
             });
         }
 
-        let length_bytes = input.get(pos..pos.checked_add(length_size).ok_or(
-            ParseError::IntegerOverflow("data run length cursor"),
-        )?)
-        .ok_or(ParseError::Truncated {
-            context: "data run length",
-            offset: pos,
-            needed: length_size,
-            available: input.len(),
-        })?;
+        let length_bytes = input
+            .get(
+                pos..pos
+                    .checked_add(length_size)
+                    .ok_or(ParseError::IntegerOverflow("data run length cursor"))?,
+            )
+            .ok_or(ParseError::Truncated {
+                context: "data run length",
+                offset: pos,
+                needed: length_size,
+                available: input.len(),
+            })?;
         let mut length = 0u64;
         for (shift, byte) in length_bytes.iter().enumerate() {
             length |= u64::from(*byte)
@@ -89,15 +92,18 @@ pub fn decode(input: &[u8]) -> Result<Vec<DataRun>> {
             });
         }
 
-        let offset_bytes = input.get(pos..pos.checked_add(offset_size).ok_or(
-            ParseError::IntegerOverflow("data run offset cursor"),
-        )?)
-        .ok_or(ParseError::Truncated {
-            context: "data run signed offset",
-            offset: pos,
-            needed: offset_size,
-            available: input.len(),
-        })?;
+        let offset_bytes = input
+            .get(
+                pos..pos
+                    .checked_add(offset_size)
+                    .ok_or(ParseError::IntegerOverflow("data run offset cursor"))?,
+            )
+            .ok_or(ParseError::Truncated {
+                context: "data run signed offset",
+                offset: pos,
+                needed: offset_size,
+                available: input.len(),
+            })?;
         let delta = if offset_size == 0 {
             None
         } else {
@@ -122,10 +128,12 @@ pub fn decode(input: &[u8]) -> Result<Vec<DataRun>> {
                     reason: "resulting LCN is negative",
                 });
             }
-            Some(u64::try_from(current_lcn).map_err(|_| ParseError::InvalidDataRun {
-                offset: header_offset,
-                reason: "resulting LCN does not fit u64",
-            })?)
+            Some(
+                u64::try_from(current_lcn).map_err(|_| ParseError::InvalidDataRun {
+                    offset: header_offset,
+                    reason: "resulting LCN does not fit u64",
+                })?,
+            )
         } else {
             None
         };

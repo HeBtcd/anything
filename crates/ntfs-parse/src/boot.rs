@@ -67,26 +67,34 @@ impl BootSector {
         let total_sectors = u64_at(input, 0x28, "total sectors")?;
         let mft_lcn = u64_at(input, 0x30, "$MFT LCN")?;
         let mft_mirror_lcn = u64_at(input, 0x38, "$MFTMirr LCN")?;
+        let cluster_count = total_sectors / u64::from(sectors_per_cluster);
+        if cluster_count == 0 {
+            return Err(ParseError::InvalidBootField(
+                "total sectors is smaller than one cluster",
+            ));
+        }
+        if mft_lcn >= cluster_count {
+            return Err(ParseError::InvalidBootField("$MFT LCN outside volume"));
+        }
+        if mft_mirror_lcn >= cluster_count {
+            return Err(ParseError::InvalidBootField("$MFTMirr LCN outside volume"));
+        }
 
         let clusters_per_file_record = *slice(input, 0x40, 1, "clusters per file record")?
             .first()
-            .ok_or(ParseError::InvalidSize("missing clusters-per-file-record byte"))?
-            as i8;
+            .ok_or(ParseError::InvalidSize(
+            "missing clusters-per-file-record byte",
+        ))? as i8;
         let clusters_per_index_record = *slice(input, 0x44, 1, "clusters per index record")?
             .first()
-            .ok_or(ParseError::InvalidSize("missing clusters-per-index-record byte"))?
-            as i8;
+            .ok_or(ParseError::InvalidSize(
+                "missing clusters-per-index-record byte",
+            ))? as i8;
 
-        let file_record_size = derive_ntfs_record_size(
-            clusters_per_file_record,
-            cluster_size,
-            "file record size",
-        )?;
-        let index_record_size = derive_ntfs_record_size(
-            clusters_per_index_record,
-            cluster_size,
-            "index record size",
-        )?;
+        let file_record_size =
+            derive_ntfs_record_size(clusters_per_file_record, cluster_size, "file record size")?;
+        let index_record_size =
+            derive_ntfs_record_size(clusters_per_index_record, cluster_size, "index record size")?;
 
         let volume_serial_number = u64_at(input, 0x48, "volume serial number")?;
         let boot_signature = u16_at(input, 0x1fe, "boot sector signature")?;
@@ -125,7 +133,9 @@ fn derive_ntfs_record_size(encoded: i8, cluster_size: u32, what: &'static str) -
 
     let shift = u32::from(encoded.unsigned_abs());
     if shift >= 32 {
-        return Err(ParseError::InvalidSize("negative record size exponent too large"));
+        return Err(ParseError::InvalidSize(
+            "negative record size exponent too large",
+        ));
     }
     1u32.checked_shl(shift)
         .ok_or(ParseError::InvalidSize("negative record size overflow"))

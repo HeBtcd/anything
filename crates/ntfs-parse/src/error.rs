@@ -11,7 +11,9 @@ pub type Result<T> = core::result::Result<T, ParseError>;
 /// display text.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ParseError {
-    #[error("truncated {context}: need {needed} bytes at offset {offset}, input has {available} bytes")]
+    #[error(
+        "truncated {context}: need {needed} bytes at offset {offset}, input has {available} bytes"
+    )]
     Truncated {
         context: &'static str,
         offset: usize,
@@ -27,6 +29,9 @@ pub enum ParseError {
 
     #[error("invalid sectors-per-cluster value {0}")]
     InvalidSectorsPerCluster(u8),
+
+    #[error("invalid NTFS boot field: {0}")]
+    InvalidBootField(&'static str),
 
     #[error("invalid cluster size or derived record size: {0}")]
     InvalidSize(&'static str),
