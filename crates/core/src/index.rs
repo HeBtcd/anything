@@ -192,6 +192,16 @@ impl Index {
         self.nodes.len()
     }
 
+    /// extra hardlinks beyond the inline first, for the query fast path
+    pub fn extra_links_of(&self, slot: usize) -> Option<&[Link]> {
+        self.extra_links.get(&(slot as u32)).map(|b| &b[..])
+    }
+
+    /// read raw node fields for the scan fast path (no copying)
+    pub fn nodes_slice(&self) -> &[Node] {
+        &self.nodes
+    }
+
     #[cfg(test)]
     pub fn nodes_mut_mark_dir(&mut self, slot: usize) {
         self.nodes[slot].flags.set(NodeFlags::IS_DIR, true);

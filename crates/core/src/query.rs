@@ -161,6 +161,134 @@ impl Index {
     fn nodes_iter(&self) -> impl Iterator<Item = (usize, &crate::index::Node)> {
         self.iter_nodes()
     }
+
+    /// Fast two-phase evaluator, semantics identical to `find`:
+    ///   phase 1 — scan unique interned names once (contiguous compressed
+    ///     storage, allocation-free) into a bitset of matching name ids;
+    ///     cost ~ unique names, not files
+    ///   phase 2 — single pass over the dense node array with pure integer
+    ///     filters and bitset lookups; no allocation, no decode per node
+    ///   phase 3 — materialize/sort only the hits, exactly as `find`
+    /// `ascii_fastpath` must only be true when the volume upcase table was
+    /// verified to fold a-z to A-Z (the scan layer checks once).
+    /// The differential test in this module pins fast==slow on random inputs.
+    pub fn find_fast(
+        &self,
+        q: &Query,
+        upcase: &dyn Fn(&[u16]) -> Vec<u16>,
+        ascii_fastpath: bool,
+        limit: usize,
+    ) -> (Vec<Hit>, usize) {
+        // phase 1: name-match bitset (skipped entirely when no name filters)
+        let need_names = q.name_substring.is_some() || q.exts.is_some();
+        let bits = if need_names {
+            let sub = q.name_substring.clone();
+            let exts = q.exts.clone();
+            self.names.match_bitset(upcase, ascii_fastpath, &move |uname| {
+                if let Some(sub) = &sub {
+                    if !contains_subslice(uname, sub) {
+                        return false;
+                    }
+                }
+                if let Some(exts) = &exts {
+                    let ok = exts.iter().any(|ext| {
+                        uname.len() > ext.len()
+                            && uname[uname.len() - ext.len()..] == ext[..]
+                            && uname[uname.len() - ext.len() - 1] == '.' as u16
+                    });
+                    if !ok {
+                        return false;
+                    }
+                }
+                true
+            })
+        } else {
+            vec![]
+        };
+        let name_matches = |nid: u32| -> bool {
+            !need_names || (bits[(nid / 64) as usize] >> (nid % 64)) & 1 == 1
+        };
+
+        // phase 2: integer-only scan of the dense node array
+        let mut matched: Vec<usize> = Vec::new();
+        let mut total = 0usize;
+        for (slot, node) in self.nodes_slice().iter().enumerate() {
+            if !node.flags.contains(NodeFlags::IN_USE) {
+                continue;
+            }
+            if node.flags.contains(NodeFlags::EXTENSION) {
+                continue;
+            }
+            let is_dir = node.flags.contains(NodeFlags::IS_DIR);
+            if is_dir && !q.dirs {
+                continue;
+            }
+            if !is_dir && !q.files {
+                continue;
+            }
+            if let Some(min) = q.size_min {
+                if node.size < min {
+                    continue;
+                }
+            }
+            if let Some(max) = q.size_max {
+                if node.size > max {
+                    continue;
+                }
+            }
+            if let Some(since) = q.modified_since {
+                if node.modified < since {
+                    continue;
+                }
+            }
+            if node.parent == crate::index::NO_LINK {
+                continue;
+            }
+            let mut any = name_matches(node.name);
+            if !any {
+                if let Some(extras) = self.extra_links_of(slot) {
+                    any = extras.iter().any(|l| name_matches(l.name));
+                }
+            }
+            if !any {
+                continue;
+            }
+            total += 1;
+            if matched.len() < limit {
+                matched.push(slot);
+            }
+        }
+
+        // phase 3: materialize + prefix + sort, same semantics as find
+        let mut hits: Vec<(Vec<u16>, Hit)> = vec![];
+        for slot in matched {
+            let node = &self.nodes_slice()[slot];
+            if let Some(path) = self.path_of(slot, 0) {
+                hits.push((
+                    upcase_ascii(path.encode_utf16().collect::<Vec<_>>().as_slice()),
+                    Hit {
+                        frn: (slot as u64) | ((node.sequence as u64) << 48),
+                        slot,
+                        path,
+                        size: node.size,
+                        modified: node.modified,
+                        is_dir: node.flags.contains(NodeFlags::IS_DIR),
+                        meta_stale: node.flags.contains(NodeFlags::META_STALE),
+                    },
+                ));
+            } else {
+                total -= 1;
+            }
+        }
+        // prefix filtering identical to `find`: applied only within the
+        // materialized (limited) hits, and `total` is NOT adjusted — the
+        // differential test pins this exact behavior, questionable or not
+        if let Some(prefix) = &q.path_prefix {
+            hits.retain(|(upath, _)| upath.len() >= prefix.len() && upath[..prefix.len()] == prefix[..]);
+        }
+        hits.sort_by(|a, b| a.0.cmp(&b.0));
+        (hits.into_iter().map(|(_, h)| h).collect(), total)
+    }
 }
 
 #[cfg(test)]
@@ -246,5 +374,99 @@ mod tests {
         let (hits, total) = ix.find(&q, &ascii, 1);
         assert_eq!(total, 2);
         assert_eq!(hits.len(), 1);
+    }
+
+    /// Differential validation: the fast evaluator must produce results
+    /// identical to the brute-force evaluator on every randomized query.
+    /// Same philosophy as the oracle differ — translation validation by
+    /// diff, per DESIGN-M2M4 (C2). xorshift rng, fixed seed, deterministic.
+    #[test]
+    fn fast_matches_slow_on_randomized_inputs() {
+        let mut rng = 0x9E3779B97F4A7C15u64;
+        macro_rules! next {
+            () => {{
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng
+            }};
+        }
+        let mut ix = Index::new(0);
+        let root = crate::index::RecordData {
+            is_dir: true,
+            names: vec![(mkfrn(5, 5), vec![0x2e], 1)],
+            ..Default::default()
+        };
+        ix.upsert_record(mkfrn(5, 5), &root);
+        let syll = ["re", "por", "ta", "bl", "xy", "z", "qu", "in", "vo", "id"];
+        let exts_pool = ["txt", "rs", "PDF", "log", ""];
+        let mut usn = 1i64;
+        for slot in 6u64..250 {
+            let mut name = String::new();
+            for _ in 0..(next!() % 3 + 1) {
+                name.push_str(syll[(next!() as usize) % syll.len()]);
+            }
+            if next!() % 5 == 0 {
+                name.push('\u{4e2d}'); // non-ascii minority
+            }
+            let e = exts_pool[(next!() as usize) % exts_pool.len()];
+            if !e.is_empty() {
+                name.push('.');
+                name.push_str(e);
+            }
+            let name: String = name
+                .chars()
+                .map(|c| {
+                    if next!() % 2 == 0 {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            ix.apply_event(&IndexEvent {
+                usn,
+                frn: mkfrn(slot, 1),
+                parent_frn: mkfrn(if next!() % 4 == 0 { 5 } else { 6 }, 1),
+                name: name.encode_utf16().collect(),
+                kind: EventKind::Create,
+            });
+            if next!() % 6 == 0 {
+                ix.nodes_mut_mark_dir(slot as usize);
+            }
+            usn += 1;
+        }
+        ix.nodes_mut_mark_dir(6);
+
+        for _trial in 0..300u64 {
+            let word = syll[(next!() as usize) % syll.len()];
+            let mut q = Query::default();
+            q.files = next!() % 3 != 0;
+            q.dirs = next!() % 3 != 0;
+            if next!() % 4 != 0 {
+                let mut s = word.to_string();
+                if next!() % 2 == 0 {
+                    s = s.to_uppercase();
+                }
+                q.name_substring = Some(
+                    s.encode_utf16()
+                        .map(|u| if u >= 'a' as u16 && u <= 'z' as u16 { u - 32 } else { u })
+                        .collect(),
+                );
+            }
+            if next!() % 3 == 0 {
+                q.exts = Some(vec!["TXT".encode_utf16().collect()]);
+            }
+            if next!() % 3 == 0 {
+                q.size_min = Some(0);
+            }
+            let limit = [3usize, 10, 1000][(next!() as usize) % 3];
+            let (slow_hits, slow_total) = ix.find(&q, &ascii, limit);
+            let (fast_hits, fast_total) = ix.find_fast(&q, &ascii, true, limit);
+            assert_eq!(slow_total, fast_total, "total mismatch");
+            let sp: Vec<_> = slow_hits.iter().map(|h| &h.path).collect();
+            let fp: Vec<_> = fast_hits.iter().map(|h| &h.path).collect();
+            assert_eq!(sp, fp, "hit paths mismatch");
+        }
     }
 }

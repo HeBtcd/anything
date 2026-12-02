@@ -151,6 +151,61 @@ impl Interner {
         self.buf.shrink_to_fit();
         self.spans.shrink_to_fit();
     }
+
+    /// Scan every unique name once, applying `pred` to its upcased form,
+    /// returning a bitset (bit i = name id i matched). The scan is over
+    /// contiguous compressed storage with a single reused decode buffer —
+    /// this is the fast first phase of name queries: cost is proportional
+    /// to unique names, not files, and allocation-free apart from the
+    /// upcase fn's own behavior on the non-ascii minority.
+    ///
+    /// `ascii_upcase_identity`: caller guarantees the volume's upcase table
+    /// folds a-z exactly to A-Z (verified once at scan time against the
+    /// real table), licensing the inline ascii fast path.
+    pub fn match_bitset(
+        &self,
+        upcase: &dyn Fn(&[u16]) -> Vec<u16>,
+        ascii_fastpath: bool,
+        pred: &dyn Fn(&[u16]) -> bool,
+    ) -> Vec<u64> {
+        let mut bits = vec![0u64; (self.spans.len() + 63) / 64];
+        let mut scratch: Vec<u16> = Vec::with_capacity(64);
+        for id in 0..self.spans.len() as u32 {
+            let (s, lf) = self.spans[id as usize];
+            let len = (lf & !COMPRESSED) as usize;
+            let start = s as usize;
+            let matched = if lf & COMPRESSED != 0 && ascii_fastpath {
+                // ascii fast path: decode + fold bytewise, no table, no alloc
+                scratch.clear();
+                scratch.extend(
+                    self.buf[start..start + len]
+                        .iter()
+                        .map(|b| (*b as u16).to_ascii_uppercase_u16()),
+                );
+                pred(&scratch)
+            } else {
+                self.write_units(id, &mut scratch);
+                pred(&upcase(&scratch))
+            };
+            if matched {
+                bits[(id / 64) as usize] |= 1u64 << (id % 64);
+            }
+        }
+        bits
+    }
+}
+
+trait AsciiUppercaseU16 {
+    fn to_ascii_uppercase_u16(self) -> u16;
+}
+impl AsciiUppercaseU16 for u16 {
+    fn to_ascii_uppercase_u16(self) -> u16 {
+        if self >= 'a' as u16 && self <= 'z' as u16 {
+            self - 32
+        } else {
+            self
+        }
+    }
 }
 
 #[cfg(test)]
