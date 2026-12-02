@@ -15,8 +15,8 @@ struct Args {
 
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
-    let file = File::create(&args.out)
-        .with_context(|| format!("create output {}", args.out.display()))?;
+    let file =
+        File::create(&args.out).with_context(|| format!("create output {}", args.out.display()))?;
     let writer = BufWriter::new(file);
     oracle::snapshot(&args.root, writer)
         .with_context(|| format!("snapshot {}", args.root.display()))?;

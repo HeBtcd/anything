@@ -43,6 +43,30 @@ aspirational; aspiration lives in the Roadmap section only.
    resident form silently fell back to identity case folding and broke ALL
    case-insensitive matching. Caught by `tail_smoke` FAIL, not by inspection.
 2. Watermark GUID byte order double-swap. Cosmetic, fixed.
+3. **Non-resident `$ATTRIBUTE_LIST` + sector-aligned raw volume IO** (the
+   hardest catch): on the seeded VHDX the oracle diff showed 26 missing
+   hardlink paths (nlinks 31 vs 5). Chain: 30+ hardlinks spill `$FILE_NAME`
+   attributes into 6 extension records; the attribute list itself goes
+   non-resident; reading it failed silently because raw volume handles
+   require read sizes in whole sectors and the list real_size is arbitrary
+   ($UpCase only worked because 128 KiB is aligned). Fix: round reads up to
+   whole clusters, truncate after. Verified: export went 440 -> 466 records.
+
+## M1 oracle diff on seeded VHDX (kernel-enumeration oracle vs raw-MFT index)
+
+**444/444 oracle paths matched. Zero divergence in frn / parent_frn /
+nlinks / attrs / timestamps / is_dir / case folding.** All 36 remaining
+mismatches are classified, none unexplained:
+
+| Class | Count | Verdict |
+|---|---|---|
+| `missing_in_a` = `$MFT`/`$Boot`/`$Extend`/`$Secure` etc. | 22 | Expected: metafiles exist in the MFT namespace but Win32 enumeration never returns them. Both sides correct. |
+| `size_mismatch` on directories only (oracle 4096+, index 0) | 8 | Semantic decision needed: spec says unnamed `$DATA` is authoritative and directories have none (their content lives in `$INDEX_ROOT`/`$INDEX_ALLOCATION`); Win32 synthesizes the index allocation size. Index currently follows spec. |
+| `reparse_mismatch` — tag identical, target empty on our side | 6 | Known gap: reparse target extraction exists in `ntfs-parse` (`parse_mount_point_target`/`parse_symlink_target`) but is not wired into the index/export. Needed for M4 loop protection anyway. |
+
+The VHDX corpus used: hardlinks(30+/file), case-sensitive dirs, 8.3 short
+names, junctions/symlinks/mountpoints/cycles, deep(220)/wide(10k) trees,
+atomic replace, pending-delete. Journal wrap positively proven by SA2.
 
 ## Roadmap (NOT yet done — no evidence exists for these)
 

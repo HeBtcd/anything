@@ -16,21 +16,20 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, CreateSymbolicLinkW, DeleteFileW, GetFileInformationByHandle,
+    CreateFileW, CreateSymbolicLinkW, DeleteFileW, FileStandardInfo, GetFileInformationByHandle,
     GetFileInformationByHandleEx, GetShortPathNameW, GetVolumeNameForVolumeMountPointW,
-    GetVolumePathNameW, MoveFileExW, FileStandardInfo, BY_HANDLE_FILE_INFORMATION,
-    FILE_STANDARD_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+    GetVolumePathNameW, MoveFileExW, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
-    SYMBOLIC_LINK_FLAG_DIRECTORY,
+    FILE_STANDARD_INFO, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE, SYMBOLIC_LINK_FLAG_DIRECTORY,
 };
-use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
 use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_MOUNT_POINT;
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, GetExitCodeProcess, TerminateProcess, DETACHED_PROCESS, PROCESS_INFORMATION,
     STARTUPINFOW,
 };
+use windows_sys::Win32::System::IO::DeviceIoControl;
 
 const WIN32_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const WIN32_FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
@@ -179,7 +178,14 @@ fn emit_event(
 }
 
 fn emit_created(seed: u64, scenario: &str, path: &Path, kind: &str) {
-    emit_event(seed, scenario, "create", Some(path), "ok", json!({ "kind": kind }));
+    emit_event(
+        seed,
+        scenario,
+        "create",
+        Some(path),
+        "ok",
+        json!({ "kind": kind }),
+    );
 }
 
 fn wide_null(s: &OsStr) -> Vec<u16> {
@@ -223,7 +229,13 @@ fn create_dir_logged(path: &Path, cfg: SeedConfig, scenario: &str, kind: &str) -
     Ok(())
 }
 
-fn write_file_logged(path: &Path, bytes: &[u8], cfg: SeedConfig, scenario: &str, kind: &str) -> Result<()> {
+fn write_file_logged(
+    path: &Path,
+    bytes: &[u8],
+    cfg: SeedConfig,
+    scenario: &str,
+    kind: &str,
+) -> Result<()> {
     fs::write(wp(path), bytes).with_context(|| format!("write file {}", path.display()))?;
     emit_created(cfg.seed, scenario, path, kind);
     Ok(())
@@ -298,13 +310,16 @@ fn remove_tree_no_follow(path: &Path) -> Result<()> {
     let is_dir = (attrs & WIN32_FILE_ATTRIBUTE_DIRECTORY) != 0;
     let is_plain_dir = is_dir && (attrs & WIN32_FILE_ATTRIBUTE_REPARSE_POINT) == 0;
     if is_plain_dir {
-        for entry in fs::read_dir(&extended).with_context(|| format!("read_dir {}", path.display()))? {
+        for entry in
+            fs::read_dir(&extended).with_context(|| format!("read_dir {}", path.display()))?
+        {
             let entry = entry?;
             remove_tree_no_follow(&entry.path())?;
         }
         fs::remove_dir(&extended).with_context(|| format!("remove_dir {}", path.display()))?;
     } else if is_dir {
-        fs::remove_dir(&extended).with_context(|| format!("remove reparse directory {}", path.display()))?;
+        fs::remove_dir(&extended)
+            .with_context(|| format!("remove reparse directory {}", path.display()))?;
     } else {
         fs::remove_file(&extended).with_context(|| format!("remove_file {}", path.display()))?;
     }
@@ -319,7 +334,9 @@ fn count_tree_no_follow(path: &Path) -> Result<u64> {
     let is_plain_dir = (attrs & WIN32_FILE_ATTRIBUTE_DIRECTORY) != 0
         && (attrs & WIN32_FILE_ATTRIBUTE_REPARSE_POINT) == 0;
     if is_plain_dir {
-        for entry in fs::read_dir(wp(path)).with_context(|| format!("count read_dir {}", path.display()))? {
+        for entry in
+            fs::read_dir(wp(path)).with_context(|| format!("count read_dir {}", path.display()))?
+        {
             count += count_tree_no_follow(&entry?.path())?;
         }
     }
@@ -495,7 +512,13 @@ fn scenario_case(base: &Path, cfg: SeedConfig) -> Result<()> {
     }
 
     let unicode = dir.join(format!("café--🦀-{:08x}.txt", cfg.seed as u32));
-    write_file_logged(&unicode, "unicode name\n".as_bytes(), cfg, scenario, "unicode-file")?;
+    write_file_logged(
+        &unicode,
+        "unicode name\n".as_bytes(),
+        cfg,
+        scenario,
+        "unicode-file",
+    )?;
     let long_component = format!("long-{}-{:016x}.txt", "x".repeat(180), cfg.seed);
     let long_path = dir.join(long_component);
     write_file_logged(&long_path, b"long name\n", cfg, scenario, "long-name-file")?;
@@ -507,8 +530,17 @@ fn scenario_shortnames(base: &Path, cfg: SeedConfig) -> Result<()> {
     let dir = base.join("shortnames");
     create_dir_logged(&dir, cfg, scenario, "directory")?;
     for index in 0..12usize {
-        let path = dir.join(format!("LongFileNameCollision{:02}_{:016x}.txt", index, cfg.seed));
-        write_file_logged(&path, format!("short-name candidate {index}\n").as_bytes(), cfg, scenario, "file")?;
+        let path = dir.join(format!(
+            "LongFileNameCollision{:02}_{:016x}.txt",
+            index, cfg.seed
+        ));
+        write_file_logged(
+            &path,
+            format!("short-name candidate {index}\n").as_bytes(),
+            cfg,
+            scenario,
+            "file",
+        )?;
         match short_path_name(&path) {
             Ok(Some(short)) => {
                 let short_name = Path::new(&short)
@@ -565,6 +597,9 @@ fn create_junction(link: &Path, target: &Path) -> Result<()> {
     let path_bytes_len = sub_len + 2 + print_len + 2;
     let data_len = 8 + path_bytes_len;
     let total_len = 8 + data_len;
+    if total_len > 16 * 1024 || data_len > u16::MAX as usize {
+        bail!("junction target is too long for a reparse data buffer");
+    }
     let mut buf = Vec::with_capacity(total_len);
     buf.extend_from_slice(&IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
     buf.extend_from_slice(&(data_len as u16).to_le_bytes());
@@ -599,7 +634,9 @@ fn create_junction(link: &Path, target: &Path) -> Result<()> {
         )
     };
     if ok == 0 {
-        return Err(os_error("DeviceIoControl(FSCTL_SET_REPARSE_POINT junction)"));
+        return Err(os_error(
+            "DeviceIoControl(FSCTL_SET_REPARSE_POINT junction)",
+        ));
     }
     Ok(())
 }
@@ -607,7 +644,10 @@ fn create_junction(link: &Path, target: &Path) -> Result<()> {
 fn create_directory_symlink(link: &Path, target: &Path) -> Result<()> {
     let link_wide = wide_null(wp(link).as_os_str());
     let target_text = normal_target_string(target);
-    let target_wide: Vec<u16> = target_text.encode_utf16().chain(std::iter::once(0)).collect();
+    let target_wide: Vec<u16> = target_text
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
     // Unsafe: both buffers are NUL-terminated and live for the call.
     let ok = unsafe {
         CreateSymbolicLinkW(
@@ -626,11 +666,15 @@ fn volume_guid_for_path(path: &Path) -> Result<String> {
     let input = wide_null(absolute_path(path).as_os_str());
     let mut root_buf = vec![0u16; 1024];
     // Unsafe: output buffers are writable and sized as passed.
-    let ok = unsafe { GetVolumePathNameW(input.as_ptr(), root_buf.as_mut_ptr(), root_buf.len() as u32) };
+    let ok =
+        unsafe { GetVolumePathNameW(input.as_ptr(), root_buf.as_mut_ptr(), root_buf.len() as u32) };
     if ok == 0 {
         return Err(os_error("GetVolumePathNameW"));
     }
-    let root_len = root_buf.iter().position(|c| *c == 0).unwrap_or(root_buf.len());
+    let root_len = root_buf
+        .iter()
+        .position(|c| *c == 0)
+        .unwrap_or(root_buf.len());
     let mut volume_root: Vec<u16> = root_buf[..root_len].to_vec();
     if !volume_root.ends_with(&[b'\\' as u16]) {
         volume_root.push(b'\\' as u16);
@@ -638,12 +682,19 @@ fn volume_guid_for_path(path: &Path) -> Result<String> {
     volume_root.push(0);
     let mut volume_buf = vec![0u16; 1024];
     let ok = unsafe {
-        GetVolumeNameForVolumeMountPointW(volume_root.as_ptr(), volume_buf.as_mut_ptr(), volume_buf.len() as u32)
+        GetVolumeNameForVolumeMountPointW(
+            volume_root.as_ptr(),
+            volume_buf.as_mut_ptr(),
+            volume_buf.len() as u32,
+        )
     };
     if ok == 0 {
         return Err(os_error("GetVolumeNameForVolumeMountPointW"));
     }
-    let len = volume_buf.iter().position(|c| *c == 0).unwrap_or(volume_buf.len());
+    let len = volume_buf
+        .iter()
+        .position(|c| *c == 0)
+        .unwrap_or(volume_buf.len());
     Ok(String::from_utf16_lossy(&volume_buf[..len]))
 }
 
@@ -655,20 +706,40 @@ fn scenario_reparse(base: &Path, cfg: SeedConfig) -> Result<()> {
     let target_b = dir.join("target_b");
     create_dir_logged(&target_a, cfg, scenario, "directory")?;
     create_dir_logged(&target_b, cfg, scenario, "directory")?;
-    write_file_logged(&target_a.join("payload.txt"), b"junction target payload\n", cfg, scenario, "file")?;
+    write_file_logged(
+        &target_a.join("payload.txt"),
+        b"junction target payload\n",
+        cfg,
+        scenario,
+        "file",
+    )?;
 
     fs::create_dir(wp(&dir.join("junction_a"))).context("create junction_a backing directory")?;
     match create_junction(&dir.join("junction_a"), &target_a) {
         Ok(()) => emit_created(cfg.seed, scenario, &dir.join("junction_a"), "junction"),
         Err(err) => {
             let _ = fs::remove_dir(wp(&dir.join("junction_a")));
-            emit_event(cfg.seed, scenario, "create", Some(&dir.join("junction_a")), "failed", json!({ "kind":"junction", "error": err.to_string() }));
+            emit_event(
+                cfg.seed,
+                scenario,
+                "create",
+                Some(&dir.join("junction_a")),
+                "failed",
+                json!({ "kind":"junction", "error": err.to_string() }),
+            );
         }
     }
 
     match create_directory_symlink(&dir.join("symlink_a"), &target_b) {
         Ok(()) => emit_created(cfg.seed, scenario, &dir.join("symlink_a"), "symlink"),
-        Err(err) => emit_event(cfg.seed, scenario, "create", Some(&dir.join("symlink_a")), "failed", json!({ "kind":"symlink", "error": err.to_string(), "note":"symlink creation requires privilege or developer mode" })),
+        Err(err) => emit_event(
+            cfg.seed,
+            scenario,
+            "create",
+            Some(&dir.join("symlink_a")),
+            "failed",
+            json!({ "kind":"symlink", "error": err.to_string(), "note":"symlink creation requires privilege or developer mode" }),
+        ),
     }
 
     fs::create_dir(wp(&dir.join("cycle"))).context("create cycle backing directory")?;
@@ -676,7 +747,14 @@ fn scenario_reparse(base: &Path, cfg: SeedConfig) -> Result<()> {
         Ok(()) => emit_created(cfg.seed, scenario, &dir.join("cycle"), "junction-cycle"),
         Err(err) => {
             let _ = fs::remove_dir(wp(&dir.join("cycle")));
-            emit_event(cfg.seed, scenario, "create", Some(&dir.join("cycle")), "failed", json!({ "kind":"junction-cycle", "error": err.to_string() }));
+            emit_event(
+                cfg.seed,
+                scenario,
+                "create",
+                Some(&dir.join("cycle")),
+                "failed",
+                json!({ "kind":"junction-cycle", "error": err.to_string() }),
+            );
         }
     }
 
@@ -692,7 +770,14 @@ fn scenario_reparse(base: &Path, cfg: SeedConfig) -> Result<()> {
                     .context("run mountvol")?;
                 if output.status.success() {
                     emit_created(cfg.seed, scenario, &mountpoint, "mountpoint");
-                    emit_event(cfg.seed, scenario, "mountpoint-target", Some(&mountpoint), "ok", json!({ "volume": volume, "note":"same volume mounted recursively without an extra volume" }));
+                    emit_event(
+                        cfg.seed,
+                        scenario,
+                        "mountpoint-target",
+                        Some(&mountpoint),
+                        "ok",
+                        json!({ "volume": volume, "note":"same volume mounted recursively without an extra volume" }),
+                    );
                 } else {
                     let _ = fs::remove_dir(wp(&mountpoint));
                     emit_event(
@@ -749,7 +834,14 @@ fn scenario_atomic(base: &Path, cfg: SeedConfig) -> Result<()> {
         let payload = format!("atomic replace seed={} iteration={}\n", cfg.seed, iteration);
         fs::write(wp(&tmp), payload).with_context(|| format!("write {}", tmp.display()))?;
         move_file_replace(&tmp, &final_path)?;
-        emit_event(cfg.seed, scenario, "atomic-replace", Some(&final_path), "ok", json!({ "iteration": iteration, "tmp": tmp.display().to_string() }));
+        emit_event(
+            cfg.seed,
+            scenario,
+            "atomic-replace",
+            Some(&final_path),
+            "ok",
+            json!({ "iteration": iteration, "tmp": tmp.display().to_string() }),
+        );
     }
     emit_created(cfg.seed, scenario, &final_path, "atomic-final-file");
     Ok(())
@@ -764,8 +856,21 @@ fn scenario_deep(base: &Path, cfg: SeedConfig) -> Result<()> {
         current = current.join(format!("d{level:03}"));
         create_dir_logged(&current, cfg, scenario, "deep-directory")?;
     }
-    write_file_logged(&current.join("leaf.txt"), format!("deep leaf seed={}\n", cfg.seed).as_bytes(), cfg, scenario, "deep-leaf-file")?;
-    emit_event(cfg.seed, scenario, "deep-depth", Some(&current), "ok", json!({ "levels": cfg.deep_levels }));
+    write_file_logged(
+        &current.join("leaf.txt"),
+        format!("deep leaf seed={}\n", cfg.seed).as_bytes(),
+        cfg,
+        scenario,
+        "deep-leaf-file",
+    )?;
+    emit_event(
+        cfg.seed,
+        scenario,
+        "deep-depth",
+        Some(&current),
+        "ok",
+        json!({ "levels": cfg.deep_levels }),
+    );
     Ok(())
 }
 
@@ -776,9 +881,16 @@ fn scenario_wide(base: &Path, cfg: SeedConfig) -> Result<()> {
     for index in 0..cfg.wide_count {
         let path = dir.join(format!("w{index:05}-{:016x}.dat", cfg.seed));
         if index % 1000 == 0 {
-            write_file_logged(&path, format!("wide {index}\n").as_bytes(), cfg, scenario, "wide-file")?;
+            write_file_logged(
+                &path,
+                format!("wide {index}\n").as_bytes(),
+                cfg,
+                scenario,
+                "wide-file",
+            )?;
         } else {
-            fs::write(wp(&path), format!("wide {index}\n")).with_context(|| format!("write {}", path.display()))?;
+            fs::write(wp(&path), format!("wide {index}\n"))
+                .with_context(|| format!("write {}", path.display()))?;
             emit_created(cfg.seed, scenario, &path, "wide-file");
         }
     }
@@ -810,7 +922,11 @@ fn scenario_frag(base: &Path, cfg: SeedConfig) -> Result<()> {
         let cfg = cfg;
         handles.push(thread::spawn(move || -> Result<()> {
             let mut files = Vec::new();
-            for (index, path) in paths.iter().enumerate().filter(|(index, _)| index % worker_count == worker) {
+            for (index, path) in paths
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| index % worker_count == worker)
+            {
                 let file = OpenOptions::new()
                     .append(true)
                     .open(wp(path))
@@ -819,10 +935,12 @@ fn scenario_frag(base: &Path, cfg: SeedConfig) -> Result<()> {
             }
             for chunk in 0..cfg.frag_chunks {
                 for (file_index, file) in &mut files {
-                    let byte = ((cfg.seed as usize + *file_index * 31 + chunk * 17 + worker) & 0xff) as u8;
+                    let byte =
+                        ((cfg.seed as usize + *file_index * 31 + chunk * 17 + worker) & 0xff) as u8;
                     let data = vec![byte; cfg.frag_chunk_bytes];
-                    file.write_all(&data)
-                        .with_context(|| format!("write fragment file={file_index} chunk={chunk}"))?;
+                    file.write_all(&data).with_context(|| {
+                        format!("write fragment file={file_index} chunk={chunk}")
+                    })?;
                 }
             }
             for (_, mut file) in files {
@@ -904,7 +1022,10 @@ fn spawn_detached_hold_open(
         quote_process_arg(&ready_file.display().to_string())
     );
     let application = wide_null(exe.as_os_str());
-    let mut command_line: Vec<u16> = command_line_text.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut command_line: Vec<u16> = command_line_text
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
     let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
     startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
     let mut process_info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
@@ -1135,7 +1256,8 @@ fn run_hold_open_inner(path: &Path, duration_secs: u64, ready_file: Option<PathB
     if duration_secs == 0 {
         bail!("hold-open duration must be nonzero");
     }
-    fs::write(wp(path), b"delete me while open").context("create hold-open pending-delete candidate")?;
+    fs::write(wp(path), b"delete me while open")
+        .context("create hold-open pending-delete candidate")?;
     let proof = mark_pending_delete(path)?;
     let ready = json!({
         "op": "hold-open-ready",
@@ -1157,7 +1279,14 @@ fn run_hold_open_inner(path: &Path, duration_secs: u64, ready_file: Option<PathB
 
 fn run_seed(root: PathBuf, cfg: SeedConfig) -> Result<()> {
     let base = prepare_base(&root, cfg)?;
-    emit_event(cfg.seed, "setup", "seed-begin", Some(&base), "ok", json!({ "requested_scenario": cfg.scenario.name() }));
+    emit_event(
+        cfg.seed,
+        "setup",
+        "seed-begin",
+        Some(&base),
+        "ok",
+        json!({ "requested_scenario": cfg.scenario.name() }),
+    );
     let scenario = cfg.scenario;
     if matches!(scenario, Scenario::All | Scenario::Hardlinks) {
         scenario_hardlinks(&base, cfg)?;
@@ -1189,7 +1318,15 @@ fn run_seed(root: PathBuf, cfg: SeedConfig) -> Result<()> {
     finish_seed(&base, cfg, scenario)
 }
 
-fn emit_churn_event(seed: u64, writer: usize, iteration: u64, op: &str, path: &Path, status: &str, error: Option<String>) {
+fn emit_churn_event(
+    seed: u64,
+    writer: usize,
+    iteration: u64,
+    op: &str,
+    path: &Path,
+    status: &str,
+    error: Option<String>,
+) {
     emit(json!({
         "seed": seed,
         "scenario": "churn",
@@ -1205,7 +1342,15 @@ fn emit_churn_event(seed: u64, writer: usize, iteration: u64, op: &str, path: &P
 fn churn_writer(root: PathBuf, writer: usize, seed: u64, stop: Arc<AtomicBool>) {
     let base = root.join("lab-churn").join(format!("writer{writer:02}"));
     if let Err(err) = fs::create_dir_all(wp(&base)) {
-        emit_churn_event(seed, writer, 0, "setup", &base, "error", Some(err.to_string()));
+        emit_churn_event(
+            seed,
+            writer,
+            0,
+            "setup",
+            &base,
+            "error",
+            Some(err.to_string()),
+        );
         return;
     }
     let mut prng = XorShift64(seed ^ ((writer as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
@@ -1220,31 +1365,67 @@ fn churn_writer(root: PathBuf, writer: usize, seed: u64, stop: Arc<AtomicBool>) 
         let operation = iteration % 4;
         match operation {
             0 => {
-                let payload = format!("writer={writer} iteration={iteration} random={:016x}", prng.next());
+                let payload = format!(
+                    "writer={writer} iteration={iteration} random={:016x}",
+                    prng.next()
+                );
                 match fs::write(wp(&path), payload) {
-                    Ok(()) => emit_churn_event(seed, writer, iteration, "create-write", &path, "ok", None),
-                    Err(err) => emit_churn_event(seed, writer, iteration, "create-write", &path, "error", Some(err.to_string())),
+                    Ok(()) => {
+                        emit_churn_event(seed, writer, iteration, "create-write", &path, "ok", None)
+                    }
+                    Err(err) => emit_churn_event(
+                        seed,
+                        writer,
+                        iteration,
+                        "create-write",
+                        &path,
+                        "error",
+                        Some(err.to_string()),
+                    ),
                 }
             }
             1 => {
                 let result = if renamed.exists() || path.exists() {
-                    move_file_replace(if path.exists() { &path } else { &renamed }, if path.exists() { &renamed } else { &path })
+                    move_file_replace(
+                        if path.exists() { &path } else { &renamed },
+                        if path.exists() { &renamed } else { &path },
+                    )
                 } else {
                     fs::write(wp(&path), b"rename seed").map_err(Into::into)
                 };
                 match result {
-                    Ok(()) => emit_churn_event(seed, writer, iteration, "rename", &path, "ok", None),
-                    Err(err) => emit_churn_event(seed, writer, iteration, "rename", &path, "error", Some(err.to_string())),
+                    Ok(()) => {
+                        emit_churn_event(seed, writer, iteration, "rename", &path, "ok", None)
+                    }
+                    Err(err) => emit_churn_event(
+                        seed,
+                        writer,
+                        iteration,
+                        "rename",
+                        &path,
+                        "error",
+                        Some(err.to_string()),
+                    ),
                 }
             }
             2 => {
                 let victim = if iteration % 8 == 2 { renamed } else { path };
                 match fs::remove_file(wp(&victim)) {
-                    Ok(()) => emit_churn_event(seed, writer, iteration, "delete", &victim, "ok", None),
+                    Ok(()) => {
+                        emit_churn_event(seed, writer, iteration, "delete", &victim, "ok", None)
+                    }
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                         emit_churn_event(seed, writer, iteration, "delete", &victim, "absent", None)
                     }
-                    Err(err) => emit_churn_event(seed, writer, iteration, "delete", &victim, "error", Some(err.to_string())),
+                    Err(err) => emit_churn_event(
+                        seed,
+                        writer,
+                        iteration,
+                        "delete",
+                        &victim,
+                        "error",
+                        Some(err.to_string()),
+                    ),
                 }
             }
             _ => {
@@ -1254,8 +1435,24 @@ fn churn_writer(root: PathBuf, writer: usize, seed: u64, stop: Arc<AtomicBool>) 
                     .map_err(Into::into)
                     .and_then(|_| move_file_replace(&tmp, &final_path));
                 match result {
-                    Ok(()) => emit_churn_event(seed, writer, iteration, "atomic-replace", &final_path, "ok", None),
-                    Err(err) => emit_churn_event(seed, writer, iteration, "atomic-replace", &final_path, "error", Some(err.to_string())),
+                    Ok(()) => emit_churn_event(
+                        seed,
+                        writer,
+                        iteration,
+                        "atomic-replace",
+                        &final_path,
+                        "ok",
+                        None,
+                    ),
+                    Err(err) => emit_churn_event(
+                        seed,
+                        writer,
+                        iteration,
+                        "atomic-replace",
+                        &final_path,
+                        "error",
+                        Some(err.to_string()),
+                    ),
                 }
             }
         }
@@ -1286,7 +1483,9 @@ fn run_churn(root: PathBuf, duration_secs: u64, seed: u64, writers: usize) -> Re
     for writer in 0..writers {
         let root = root.clone();
         let stop = Arc::clone(&stop);
-        handles.push(thread::spawn(move || churn_writer(root, writer, seed, stop)));
+        handles.push(thread::spawn(move || {
+            churn_writer(root, writer, seed, stop)
+        }));
     }
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(duration_secs) {
@@ -1374,7 +1573,10 @@ mod tests {
     #[test]
     fn extended_paths_use_win32_long_path_prefix() {
         let path = Path::new(r"C:\example\file.txt");
-        assert_eq!(extended_path(path).as_os_str().to_string_lossy(), r"\\?\C:\example\file.txt");
+        assert_eq!(
+            extended_path(path).as_os_str().to_string_lossy(),
+            r"\\?\C:\example\file.txt"
+        );
     }
 
     #[test]

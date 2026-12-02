@@ -343,24 +343,104 @@ fn follow_attribute_list(
         if attr.attribute_type != AttributeType::AttributeList {
             continue;
         }
-        let Some(value) = attr.resident_value() else {
-            continue; // non-resident attribute list: rare; visible via oracle diff
-        };
-        let Ok(entries) = ntfs_parse::parse_attribute_list_entries(value) else {
+        // resident form: parse in place. Non-resident form (real on files
+        // with many hardlinks/extensions — the oracle diff caught this):
+        // the list payload lives at volume LCNs described by its own data
+        // runs and must be read in first.
+        let mut owned;
+        let value = if let Some(v) = attr.resident_value() {
+            v
+        } else if let Some(nr) = attr.non_resident() {
+            let Ok(runs) = decode(nr.data_runs) else {
+                continue;
+            };
+            let want = nr.real_size as usize;
+            if want == 0 || want > 16 * 1024 * 1024 {
+                continue; // absurd list size: corrupt record, oracle will see it
+            }
+            // raw volume handles impose sector-aligned offsets AND sizes
+            // that are multiples of the sector size; the attribute list's
+            // real_size is arbitrary, so reads must round up to whole
+            // clusters and the meaningful prefix taken afterwards. (This
+            // is why $UpCase read "worked" before: 128 KiB is aligned.)
+            let alloc = ((want as u64 + cluster - 1) / cluster * cluster) as usize;
+            owned = vec![0u8; alloc];
+            let mut written = 0usize;
+            let mut io_ok = true;
+            for run in &runs {
+                if written >= want {
+                    break;
+                }
+                let Some(lcn) = run.lcn else {
+                    written += ((run.length * cluster) as usize).min(want - written);
+                    continue;
+                };
+                let run_bytes = (run.length * cluster) as usize;
+                let take = run_bytes.min(alloc - written);
+                if vol
+                    .read_exact_at(lcn * cluster, &mut owned[written..written + take])
+                    .is_err()
+                {
+                    io_ok = false;
+                    break;
+                }
+                written += take;
+            }
+            owned.truncate(want);
+            if !io_ok || written == 0 {
+                continue;
+            }
+            &owned
+        } else {
             continue;
         };
+        let dbg = std::env::var_os("NFA_DEBUG_ALIST").is_some();
+        let Ok(entries) = ntfs_parse::parse_attribute_list_entries(value) else {
+            if dbg {
+                eprintln!("[alist] rec#{:?}: entry parse FAILED", base.record_number);
+            }
+            continue;
+        };
+        if dbg {
+            eprintln!(
+                "[alist] rec#{:?}: {} entries",
+                base.record_number,
+                entries.len()
+            );
+        }
         for entry in entries {
             let idx = entry.base_file_reference.index();
             if idx == base.record_number.unwrap_or(u32::MAX) as u64 {
                 continue; // self-segment already processed
             }
+            if dbg {
+                eprintln!(
+                    "[alist]   entry type={:?} -> seg rec#{}",
+                    entry.attribute_type, idx
+                );
+            }
             if read_record_at(vol, extents, cluster, recsize, idx, scratch).is_err() {
+                if dbg {
+                    eprintln!("[alist]   read rec#{} FAILED", idx);
+                }
                 continue;
             }
             let Ok(ext_rec) = FileRecord::parse(scratch, true) else {
+                if dbg {
+                    eprintln!("[alist]   parse rec#{} FAILED", idx);
+                }
                 continue;
             };
             let ext = extract(&ext_rec);
+            if dbg {
+                eprintln!(
+                    "[alist]   rec#{} parsed: {} names, ext_in_use={} ext_is_ext={}",
+                    idx,
+                    ext.names.len(),
+                    ext_rec.in_use(),
+                    ext_rec.is_extension_record()
+                );
+            }
             for n in ext.names {
                 if !data.names.contains(&n) {
                     data.names.push(n);

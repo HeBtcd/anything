@@ -7,3 +7,4 @@ pub mod query;
 pub mod scan;
 pub mod watermark;
 pub mod tail;
+pub mod snapshot;

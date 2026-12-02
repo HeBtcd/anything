@@ -21,8 +21,8 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES,
-    ERROR_NOT_ALL_ASSIGNED, FILETIME, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, GetLastError, ERROR_FILE_NOT_FOUND, ERROR_NOT_ALL_ASSIGNED, ERROR_NO_MORE_FILES,
+    FILETIME, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, LookupPrivilegeValueW, SE_BACKUP_NAME, SE_PRIVILEGE_ENABLED,
@@ -31,15 +31,15 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FindClose, FindFirstFileW, FindNextFileW, GetFileInformationByHandle,
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, WIN32_FIND_DATAW,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::Ioctl::FSCTL_GET_REPARSE_POINT;
-use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::SystemServices::{
     IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::System::IO::DeviceIoControl;
 
 const MAX_REPARSE_DATA_BUFFER_SIZE: usize = 16 * 1024;
 const FRN_SLOT_MASK: u64 = 0x0000_ffff_ffff_ffff;
@@ -212,7 +212,8 @@ fn enable_backup_privileges_inner() -> std::result::Result<(), String> {
             }
             let err = GetLastError();
             if err == ERROR_NOT_ALL_ASSIGNED {
-                result = Err("backup/restore privilege was not present in the process token".into());
+                result =
+                    Err("backup/restore privilege was not present in the process token".into());
                 break;
             }
         }
@@ -371,11 +372,23 @@ fn parse_reparse_target(tag: u32, buf: &[u8]) -> String {
         return String::new();
     }
 
-    let path_buffer_base = if tag == IO_REPARSE_TAG_SYMLINK { 20usize } else { 16usize };
-    let Some(substitute_offset) = read_u16_le(buf, 8) else { return String::new() };
-    let Some(substitute_len) = read_u16_le(buf, 10) else { return String::new() };
-    let Some(print_offset) = read_u16_le(buf, 12) else { return String::new() };
-    let Some(print_len) = read_u16_le(buf, 14) else { return String::new() };
+    let path_buffer_base = if tag == IO_REPARSE_TAG_SYMLINK {
+        20usize
+    } else {
+        16usize
+    };
+    let Some(substitute_offset) = read_u16_le(buf, 8) else {
+        return String::new();
+    };
+    let Some(substitute_len) = read_u16_le(buf, 10) else {
+        return String::new();
+    };
+    let Some(print_offset) = read_u16_le(buf, 12) else {
+        return String::new();
+    };
+    let Some(print_len) = read_u16_le(buf, 14) else {
+        return String::new();
+    };
 
     let print = utf16_field(
         buf,
@@ -387,7 +400,10 @@ fn parse_reparse_target(tag: u32, buf: &[u8]) -> String {
         path_buffer_base + substitute_offset as usize,
         substitute_len as usize,
     );
-    let mut target = print.filter(|s| !s.is_empty()).or(substitute).unwrap_or_default();
+    let mut target = print
+        .filter(|s| !s.is_empty())
+        .or(substitute)
+        .unwrap_or_default();
     if let Some(stripped) = target.strip_prefix(r"\??\") {
         target = stripped.to_string();
     }
@@ -416,11 +432,17 @@ fn query_reparse(handle: HANDLE, path: &Path, attrs: u32) -> Result<Option<Repar
     };
     if ok == 0 {
         let code = unsafe { GetLastError() };
-        return Err(os_error("DeviceIoControl(FSCTL_GET_REPARSE_POINT)", path, code));
+        return Err(os_error(
+            "DeviceIoControl(FSCTL_GET_REPARSE_POINT)",
+            path,
+            code,
+        ));
     }
     let used = (returned as usize).min(buf.len());
     if used < 8 {
-        return Err(OracleError::MalformedReparseBuffer(path.display().to_string()));
+        return Err(OracleError::MalformedReparseBuffer(
+            path.display().to_string(),
+        ));
     }
     let tag = read_u32_le(&buf[..used], 0)
         .ok_or_else(|| OracleError::MalformedReparseBuffer(path.display().to_string()))?;
@@ -577,12 +599,11 @@ pub fn read_snapshot<R: Read>(reader: R) -> Result<Vec<SnapshotRecord>> {
         if line.trim().is_empty() {
             continue;
         }
-        let record: SnapshotRecord = serde_json::from_str(&line).map_err(|err| {
-            OracleError::MalformedInput {
+        let record: SnapshotRecord =
+            serde_json::from_str(&line).map_err(|err| OracleError::MalformedInput {
                 line: index + 1,
                 message: err.to_string(),
-            }
-        })?;
+            })?;
         records.push(record);
     }
     Ok(records)
@@ -727,27 +748,69 @@ fn compare_record(
     compare_frn(path, "frn", a.frn, b.frn, mismatches)?;
     compare_frn(path, "parent_frn", a.parent_frn, b.parent_frn, mismatches)?;
     if a.is_dir != b.is_dir {
-        mismatches.push(mismatch(MismatchKind::TypeMismatch, path, "is_dir", a.is_dir, b.is_dir)?);
+        mismatches.push(mismatch(
+            MismatchKind::TypeMismatch,
+            path,
+            "is_dir",
+            a.is_dir,
+            b.is_dir,
+        )?);
     }
     if a.size != b.size {
-        mismatches.push(mismatch(MismatchKind::SizeMismatch, path, "size", a.size, b.size)?);
+        mismatches.push(mismatch(
+            MismatchKind::SizeMismatch,
+            path,
+            "size",
+            a.size,
+            b.size,
+        )?);
     }
     if !options.exclude_timestamps {
         if a.created != b.created {
-            mismatches.push(mismatch(MismatchKind::TimeMismatch, path, "created", a.created, b.created)?);
+            mismatches.push(mismatch(
+                MismatchKind::TimeMismatch,
+                path,
+                "created",
+                a.created,
+                b.created,
+            )?);
         }
         if a.modified != b.modified {
-            mismatches.push(mismatch(MismatchKind::TimeMismatch, path, "modified", a.modified, b.modified)?);
+            mismatches.push(mismatch(
+                MismatchKind::TimeMismatch,
+                path,
+                "modified",
+                a.modified,
+                b.modified,
+            )?);
         }
     }
     if a.attrs != b.attrs {
-        mismatches.push(mismatch(MismatchKind::AttrsMismatch, path, "attrs", a.attrs, b.attrs)?);
+        mismatches.push(mismatch(
+            MismatchKind::AttrsMismatch,
+            path,
+            "attrs",
+            a.attrs,
+            b.attrs,
+        )?);
     }
     if a.nlinks != b.nlinks {
-        mismatches.push(mismatch(MismatchKind::NlinksMismatch, path, "nlinks", a.nlinks, b.nlinks)?);
+        mismatches.push(mismatch(
+            MismatchKind::NlinksMismatch,
+            path,
+            "nlinks",
+            a.nlinks,
+            b.nlinks,
+        )?);
     }
     if a.reparse != b.reparse {
-        mismatches.push(mismatch(MismatchKind::ReparseMismatch, path, "reparse", &a.reparse, &b.reparse)?);
+        mismatches.push(mismatch(
+            MismatchKind::ReparseMismatch,
+            path,
+            "reparse",
+            &a.reparse,
+            &b.reparse,
+        )?);
     }
     if a.file_id128 != b.file_id128 {
         mismatches.push(mismatch(
@@ -853,7 +916,9 @@ mod tests {
         snapshot(&root, &mut out).unwrap();
         let records = read_snapshot(&out[..]).unwrap();
         assert_eq!(records[0].path, "\\");
-        assert!(records.iter().any(|r| r.path == "\\child\\file.txt" && r.size == 3));
+        assert!(records
+            .iter()
+            .any(|r| r.path == "\\child\\file.txt" && r.size == 3));
         assert!(records.iter().all(|r| r.frn != 0));
         std::fs::remove_dir_all(&root).unwrap();
     }

@@ -151,6 +151,20 @@ impl Index {
         self.nodes[slot].flags.set(NodeFlags::IS_DIR, true);
     }
 
+    /// Full FRN for a slot using its live sequence number; sequence 0 when
+    /// the slot is vacant (callers treat that as a defect to surface).
+    pub fn frn_of_slot(&self, slot: usize) -> u64 {
+        match self.nodes.get(slot) {
+            Some(n) => (slot as u64) | ((n.sequence as u64) << 48),
+            None => slot as u64,
+        }
+    }
+
+    /// Read-only node access for snapshot/export layers.
+    pub fn node_at(&self, slot: usize) -> Option<&Node> {
+        self.nodes.get(slot)
+    }
+
     /// Validate a full frn against current occupancy.
     pub fn valid(&self, frn: u64) -> bool {
         let slot = frn_slot(frn);
