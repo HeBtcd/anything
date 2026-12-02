@@ -29,6 +29,13 @@ fn main() {
         scan.index.names.len(),
         scan.index.names.heap_bytes()
     );
+    println!(
+        "process: private_bytes={}MB peak_private={}MB ({} slots)",
+        private_bytes() / 1048576,
+        peak_private_bytes() / 1048576,
+        scan.index.slot_count()
+    );
+    println!("node_size_bytes={}", std::mem::size_of::<core::index::Node>());
     // sample a few paths as a sanity display
     let mut shown = 0;
     for (slot, node) in scan.index.iter_nodes() {
@@ -47,4 +54,42 @@ fn main() {
 
 fn guid_bytes(u: &ntfs_io::Uuid) -> [u8; 16] {
     *u.as_bytes()
+}
+
+#[repr(C)]
+struct Pmc {
+    cb: u32,
+    page_faults: u32,
+    peak_ws: usize,
+    ws: usize,
+    quota_peak_paged: usize,
+    quota_paged: usize,
+    quota_peak_nonpaged: usize,
+    quota_nonpaged: usize,
+    pagefile: usize,
+    peak_pagefile: usize,
+}
+
+#[link(name = "psapi")]
+extern "system" {
+    fn GetProcessMemoryInfo(process: isize, counters: *mut Pmc, cb: u32) -> i32;
+}
+
+fn read_pmc() -> (usize, usize) {
+    unsafe {
+        let mut pmc: Pmc = std::mem::zeroed();
+        pmc.cb = std::mem::size_of::<Pmc>() as u32;
+        if GetProcessMemoryInfo(-1, &mut pmc, pmc.cb) != 0 {
+            (pmc.pagefile, pmc.peak_pagefile)
+        } else {
+            (0, 0)
+        }
+    }
+}
+
+fn private_bytes() -> usize {
+    read_pmc().0
+}
+fn peak_private_bytes() -> usize {
+    read_pmc().1
 }

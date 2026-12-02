@@ -26,18 +26,10 @@ pub struct Link {
     pub name: u32, // interned utf16
 }
 
-#[derive(Clone, Debug)]
-enum Links {
-    Vacant,
-    One(Link),
-    Multi(Vec<Link>),
-}
-
-impl Default for Links {
-    fn default() -> Self {
-        Links::Vacant
-    }
-}
+/// sentinel in Node.parent: no links at all (vacant or pending-delete).
+/// Real parent slots cannot reach u32::MAX (that would be a 4-billion-
+/// record MFT), so the sentinel is unrepresentable as a real parent.
+pub const NO_LINK: u32 = u32::MAX;
 
 // tiny bitflags substitute to avoid the dependency for one byte of flags
 macro_rules! bitflags_like {
@@ -66,19 +58,40 @@ bitflags_like! {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+/// Dense node: exactly 40 bytes. The first (usually only) directory link is
+/// inlined; the overwhelming majority of files have exactly one link, so the
+/// enum-with-Vec representation (~32 bytes of links overhead per node) was
+/// the dominant memory waste at million-file scale. Rarely-used data moved
+/// to sparse side tables on Index: reparse tags (almost no files are reparse
+/// points), usn high-water overrides (almost no records are hot), and extra
+/// hardlinks (almost no files are multi-linked).
+#[derive(Clone, Copy, Debug)]
 pub struct Node {
-    pub sequence: u16, // 0 = slot never occupied / vacant
-    pub flags: NodeFlags,
-    pub attrs: u32,
-    pub reparse_tag: u32,
     pub size: u64,
     pub created: i64,
     pub modified: i64,
-    /// per-record journal high-water: events with usn <= this are stale
-    /// replays of state the scan already incorporated. Key to idempotent replay.
-    pub last_usn: i64,
-    links: Links,
+    /// first link's parent slot, or NO_LINK when the record has no links
+    pub parent: u32,
+    /// first link's interned name (meaningless when parent == NO_LINK)
+    pub name: u32,
+    pub attrs: u32,
+    pub sequence: u16, // 0 = slot never occupied / vacant
+    pub flags: NodeFlags,
+}
+
+impl Default for Node {
+    fn default() -> Self {
+        Node {
+            size: 0,
+            created: 0,
+            modified: 0,
+            parent: NO_LINK,
+            name: 0,
+            attrs: 0,
+            sequence: 0,
+            flags: NodeFlags::default(),
+        }
+    }
 }
 
 /// A decoded journal/event input to the index. Construction from raw USN
@@ -121,6 +134,15 @@ pub struct Index {
     pub names: Interner,
     /// scan-start usn: initial per-record watermark baseline during cold scan
     pub scan_start_usn: i64,
+    /// hardlinks beyond the first, keyed by slot; only multi-linked files
+    /// (a small minority on real volumes) cost anything here
+    extra_links: std::collections::HashMap<u32, Box<[Link]>>,
+    /// reparse tags, keyed by slot; only actual reparse points
+    reparse_tags: std::collections::HashMap<u32, u32>,
+    /// per-record journal high-water for records touched by post-scan
+    /// events; absent = scan_start_usn baseline. Events with usn <= the
+    /// effective high-water are stale replays of state already incorporated.
+    usn_overrides: std::collections::HashMap<u32, i64>,
 }
 
 impl Index {
@@ -129,7 +151,26 @@ impl Index {
             nodes: Vec::new(),
             names: Interner::default(),
             scan_start_usn,
+            extra_links: std::collections::HashMap::new(),
+            reparse_tags: std::collections::HashMap::new(),
+            usn_overrides: std::collections::HashMap::new(),
         }
+    }
+
+    /// reparse tag for a slot (0 = not a reparse point)
+    pub fn reparse_tag_of(&self, slot: usize) -> u32 {
+        self.reparse_tags.get(&(slot as u32)).copied().unwrap_or(0)
+    }
+
+    fn last_usn_of(&self, slot: usize) -> i64 {
+        self.usn_overrides
+            .get(&(slot as u32))
+            .copied()
+            .unwrap_or(self.scan_start_usn)
+    }
+
+    fn set_last_usn(&mut self, slot: usize, usn: i64) {
+        self.usn_overrides.insert(slot as u32, usn);
     }
 
     fn ensure_slot(&mut self, slot: usize) {
@@ -144,6 +185,11 @@ impl Index {
 
     pub fn iter_nodes(&self) -> impl Iterator<Item = (usize, &Node)> {
         self.nodes.iter().enumerate()
+    }
+
+    /// total allocated slots (including vacant) — the density baseline
+    pub fn slot_count(&self) -> usize {
+        self.nodes.len()
     }
 
     #[cfg(test)]
@@ -203,67 +249,134 @@ impl Index {
                 });
             }
         }
+        // scan state is authoritative: replace side-table entries wholesale
+        self.usn_overrides.remove(&(slot as u32));
+        if data.reparse_tag != 0 {
+            self.reparse_tags.insert(slot as u32, data.reparse_tag);
+        } else {
+            self.reparse_tags.remove(&(slot as u32));
+        }
         let node = &mut self.nodes[slot];
         node.sequence = seq;
         node.flags = NodeFlags::IN_USE;
         node.flags.set(NodeFlags::IS_DIR, data.is_dir);
         node.flags.set(NodeFlags::REPARSE, data.reparse_tag != 0);
         node.attrs = data.attrs;
-        node.reparse_tag = data.reparse_tag;
         node.size = data.size;
         node.created = data.created;
         node.modified = data.modified;
-        node.last_usn = self.scan_start_usn;
-        node.links = match links.len() {
-            0 => Links::Vacant,
-            1 => Links::One(links[0]),
-            _ => Links::Multi(links),
-        };
+        match links.first() {
+            None => {
+                node.parent = NO_LINK;
+                node.name = 0;
+                self.extra_links.remove(&(slot as u32));
+            }
+            Some(first) => {
+                node.parent = first.parent;
+                node.name = first.name;
+                if links.len() > 1 {
+                    self.extra_links
+                        .insert(slot as u32, links[1..].to_vec().into_boxed_slice());
+                } else {
+                    self.extra_links.remove(&(slot as u32));
+                }
+            }
+        }
     }
 
     pub fn links_of(&self, slot: usize) -> Vec<Link> {
-        match &self.nodes.get(slot).map(|n| &n.links) {
-            Some(Links::One(l)) => vec![*l],
-            Some(Links::Multi(v)) => v.clone(),
-            _ => vec![],
+        let Some(node) = self.nodes.get(slot) else {
+            return vec![];
+        };
+        if node.parent == NO_LINK {
+            return vec![];
         }
+        let mut out = vec![Link {
+            parent: node.parent,
+            name: node.name,
+        }];
+        if let Some(extra) = self.extra_links.get(&(slot as u32)) {
+            out.extend_from_slice(extra);
+        }
+        out
+    }
+
+    /// clear every per-record trace of a slot: node + all side tables.
+    /// Sequence number is preserved by callers that need it.
+    fn clear_slot(&mut self, slot: usize) {
+        self.nodes[slot] = Node::default();
+        self.extra_links.remove(&(slot as u32));
+        self.reparse_tags.remove(&(slot as u32));
     }
 
     fn add_link(&mut self, slot: usize, link: Link) {
         let node = &mut self.nodes[slot];
-        let exists = match &node.links {
-            Links::One(l) => *l == link,
-            Links::Multi(v) => v.contains(&link),
-            Links::Vacant => false,
-        };
-        if exists {
+        if node.parent == NO_LINK {
+            node.parent = link.parent;
+            node.name = link.name;
             return;
         }
-        node.links = match std::mem::take(&mut node.links) {
-            Links::Vacant => Links::One(link),
-            Links::One(l) => Links::Multi(vec![l, link]),
-            Links::Multi(mut v) => {
-                v.push(link);
-                Links::Multi(v)
+        if node.parent == link.parent && node.name == link.name {
+            return; // duplicate
+        }
+        if let Some(extra) = self.extra_links.get_mut(&(slot as u32)) {
+            if extra.contains(&link) {
+                return;
             }
-        };
+            let mut v = extra.to_vec();
+            v.push(link);
+            self.extra_links.insert(slot as u32, v.into_boxed_slice());
+        } else {
+            self.extra_links
+                .insert(slot as u32, vec![link].into_boxed_slice());
+        }
     }
 
     fn remove_link(&mut self, slot: usize, parent: u32, name: u32) {
         let node = &mut self.nodes[slot];
-        node.links = match std::mem::take(&mut node.links) {
-            Links::One(l) if l.parent == parent && l.name == name => Links::Vacant,
-            Links::One(l) => Links::One(l),
-            Links::Multi(mut v) => {
-                v.retain(|l| !(l.parent == parent && l.name == name));
-                match v.len() {
-                    0 => Links::Vacant,
-                    1 => Links::One(v[0]),
-                    _ => Links::Multi(v),
+        if node.parent == NO_LINK {
+            return;
+        }
+        let inline_matches = node.parent == parent && node.name == name;
+        if inline_matches {
+            // promote the first extra link into the inline slot, if any
+            let mut promoted = None;
+            if let Some(extra) = self.extra_links.get_mut(&(slot as u32)) {
+                if !extra.is_empty() {
+                    let mut v = extra.to_vec();
+                    promoted = Some(v.remove(0));
+                    if v.is_empty() {
+                        self.extra_links.remove(&(slot as u32));
+                    } else {
+                        self.extra_links.insert(slot as u32, v.into_boxed_slice());
+                    }
                 }
             }
-            other => other,
-        };
+            let node = &mut self.nodes[slot];
+            match promoted {
+                Some(l) => {
+                    node.parent = l.parent;
+                    node.name = l.name;
+                }
+                None => {
+                    node.parent = NO_LINK;
+                    node.name = 0;
+                }
+            }
+            return;
+        }
+        // not the inline link: search extras
+        if let Some(extra) = self.extra_links.get_mut(&(slot as u32)) {
+            if extra.iter().any(|l| l.parent == parent && l.name == name) {
+                let mut v = extra.to_vec();
+                v.retain(|l| !(l.parent == parent && l.name == name));
+                if v.is_empty() {
+                    self.extra_links.remove(&(slot as u32));
+                } else {
+                    self.extra_links.insert(slot as u32, v.into_boxed_slice());
+                }
+            }
+        }
     }
 
     /// Hot-path event application. Idempotent by construction:
@@ -275,8 +388,7 @@ impl Index {
         let slot = frn_slot(ev.frn);
         let seq = frn_seq(ev.frn);
         self.ensure_slot(slot);
-        let node_usn = self.nodes[slot].last_usn;
-        if ev.usn <= node_usn {
+        if ev.usn <= self.last_usn_of(slot) {
             return false; // stale replay
         }
         let occupied = self.nodes[slot].flags.contains(NodeFlags::IN_USE);
@@ -287,12 +399,11 @@ impl Index {
                 if occupied && !seq_match {
                     // slot reused: old occupant died without us seeing it
                     // (journal wrap or scan gap). Drop stale state, accept new.
-                    self.nodes[slot] = Node::default();
+                    self.clear_slot(slot);
                 }
-                let node = &mut self.nodes[slot];
-                node.sequence = seq;
-                node.flags.set(NodeFlags::IN_USE, true);
-                node.last_usn = ev.usn;
+                self.nodes[slot].sequence = seq;
+                self.nodes[slot].flags.set(NodeFlags::IN_USE, true);
+                self.set_last_usn(slot, ev.usn);
                 let nid = self.names.intern(&ev.name);
                 let parent = frn_slot(ev.parent_frn) as u32;
                 self.add_link(slot, Link { parent, name: nid });
@@ -303,7 +414,7 @@ impl Index {
                 }
                 let nid = self.names.intern(&ev.name);
                 let parent = frn_slot(ev.parent_frn) as u32;
-                self.nodes[slot].last_usn = ev.usn;
+                self.set_last_usn(slot, ev.usn);
                 self.remove_link(slot, parent, nid);
                 // a file with zero links is pending delete; keep the record
                 // (delete event or reuse will retire it)
@@ -312,20 +423,19 @@ impl Index {
                 if !occupied || !seq_match {
                     return false;
                 }
-                self.nodes[slot].last_usn = ev.usn;
-                // delete invalidates the record entirely
-                let seq_next = self.nodes[slot].sequence;
-                self.nodes[slot] = Node::default();
-                self.nodes[slot].sequence = seq_next;
-                self.nodes[slot].last_usn = ev.usn;
+                // delete invalidates the record entirely; sequence and the
+                // usn high-water survive so stale replays stay inert
+                let seq_keep = self.nodes[slot].sequence;
+                self.clear_slot(slot);
+                self.nodes[slot].sequence = seq_keep;
+                self.set_last_usn(slot, ev.usn);
             }
             EventKind::Modify => {
                 if !occupied || !seq_match {
                     return false;
                 }
-                let node = &mut self.nodes[slot];
-                node.last_usn = ev.usn;
-                node.flags.set(NodeFlags::META_STALE, true);
+                self.nodes[slot].flags.set(NodeFlags::META_STALE, true);
+                self.set_last_usn(slot, ev.usn);
             }
         }
         true

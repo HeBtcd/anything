@@ -1,7 +1,7 @@
-//! Export the index as oracle-format snapshot JSONL for independent diffing.
+﻿//! Export the index as oracle-format snapshot JSONL for independent diffing.
 //!
 //! The oracle's enumeration order is path-sorted; ours is slot order, so the
-//! differ must sort — but emitting sorted here keeps downstream trivial.
+//! differ must sort 鈥?but emitting sorted here keeps downstream trivial.
 //! Format per CONTRACTS.md: path/frn/parent_frn/size/is_dir/reparse/nlinks/
 //! created/modified/attrs as raw ntfs-time ticks.
 
@@ -13,7 +13,7 @@ pub struct ExportStats {
     pub skipped_unmaterializable: usize,
 }
 
-/// Write one JSONL record per (node, link) pair — hardlinked files appear
+/// Write one JSONL record per (node, link) pair 鈥?hardlinked files appear
 /// once per path, matching how the oracle enumerates them.
 pub fn export_snapshot(index: &Index, out: &mut dyn Write) -> ExportStats {
     let mut rows: Vec<String> = vec![];
@@ -47,11 +47,11 @@ pub fn export_snapshot(index: &Index, out: &mut dyn Write) -> ExportStats {
                 // flag rather than silently accept
                 index.frn_of_slot(l.parent as usize)
             };
-            let reparse = if node.reparse_tag != 0 {
+            let rtag = index.reparse_tag_of(slot); let reparse = if rtag != 0 {
                 // target unknown: the index stores the tag only. Empty string,
-                // not null — the oracle schema types target as a string, and
+                // not null 鈥?the oracle schema types target as a string, and
                 // target comparison is where reparse fidelity would surface
-                format!("{{\"tag\":{},\"target\":\"\"}}", node.reparse_tag)
+                format!("{{\"tag\":{},\"target\":\"\"}}", rtag)
             } else {
                 "null".to_string()
             };
