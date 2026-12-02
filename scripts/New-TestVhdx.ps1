@@ -109,6 +109,12 @@ function Set-UsnJournalSize {
     )
     $query = & fsutil.exe usn queryjournal $VolumePath 2>&1 | Out-String
     if ($LASTEXITCODE -eq 0) {
+        if ($query -match 'Maximum Size\s*:\s*0x([0-9a-fA-F]+)' -and [Convert]::ToUInt64($Matches[1], 16) -eq $MaximumSize) {
+            # Preserve the journal ID and existing watermarks when the requested
+            # size is already active; that is the useful idempotent behavior for
+            # repeated harness setup.
+            return (Get-UsnJournalState -VolumePath $VolumePath)
+        }
         $deleteOutput = & fsutil.exe usn deletejournal /D $VolumePath 2>&1 | Out-String
         if ($LASTEXITCODE -ne 0) {
             throw "fsutil usn deletejournal failed for ${VolumePath}:`n$deleteOutput"
@@ -166,6 +172,10 @@ $image = Get-DiskImage -ImagePath $VhdxPath -ErrorAction SilentlyContinue
 if ($null -eq $image) {
     throw "Get-DiskImage cannot see $VhdxPath"
 }
+$imageWasAttached = [bool]$image.Attached
+if ($alreadyMountedPartition.Count -ne 0 -and -not $imageWasAttached) {
+    throw "$MountAccessPath is already a volume mountpoint, but $VhdxPath is not attached. Refusing to reuse or format a volume belonging to someone else."
+}
 if (-not $image.Attached) {
     Mount-DiskImage -ImagePath $VhdxPath -ErrorAction Stop | Out-Null
     $image = Wait-DiskImageAttached -ImagePath $VhdxPath
@@ -174,6 +184,9 @@ if (-not $image.Attached) {
 $disk = $image | Get-Disk -ErrorAction SilentlyContinue
 if ($null -eq $disk) {
     throw "Attached image $VhdxPath did not expose a disk object."
+}
+if ($alreadyMountedPartition.Count -ne 0 -and $alreadyMountedPartition[0].DiskNumber -ne $disk.Number) {
+    throw "$MountAccessPath is already mounted by disk $($alreadyMountedPartition[0].DiskNumber), while $VhdxPath is disk $($disk.Number). Refusing to reuse another volume."
 }
 if ($disk.IsOffline) {
     Set-Disk -Number $disk.Number -IsOffline:$false -ErrorAction Stop | Out-Null

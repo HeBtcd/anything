@@ -449,12 +449,28 @@ fn join_logical(parent: &str, child: &str) -> String {
     }
 }
 
-/// Snapshot a tree using the default locale-independent Unicode uppercase
-/// ordering. Integration code that knows a volume's exact `$UpCase` table can
-/// use `snapshot_with_fold` to supply identical folding. The fold affects only
+/// Locale-independent one-to-one uppercase approximation used only when the
+/// caller cannot supply a volume `$UpCase` fold. Multi-character Unicode
+/// expansions are left unexpanded because NTFS `$UpCase` is a UTF-16-unit
+/// table, not a locale-sensitive string expansion table.
+pub fn simple_ntfsish_upcase(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for ch in path.chars() {
+        let mut upper = ch.to_uppercase();
+        match (upper.next(), upper.next()) {
+            (Some(single), None) => out.push(single),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Snapshot a tree using the default locale-independent uppercase ordering.
+/// Integration code that knows a volume's exact `$UpCase` table can use
+/// `snapshot_with_fold` to supply identical folding. The fold affects only
 /// output ordering; paths are still emitted verbatim.
 pub fn snapshot<W: Write>(root: &Path, out: W) -> Result<()> {
-    snapshot_with_fold(root, out, |path| path.to_uppercase())
+    snapshot_with_fold(root, out, simple_ntfsish_upcase)
 }
 
 /// Snapshot a tree. The root itself is followed if it is a mount point or
@@ -468,10 +484,11 @@ where
     enable_backup_privileges();
     let mut records = Vec::new();
     enumerate_node(root, "\\", 0, false, &mut records)?;
-    records.sort_by(|a, b| {
-        fold(&a.path)
-            .cmp(&fold(&b.path))
-            .then_with(|| a.path.as_str().cmp(b.path.as_str()))
+    records.sort_by_cached_key(|record| {
+        (
+            fold(&record.path).encode_utf16().collect::<Vec<u16>>(),
+            record.path.encode_utf16().collect::<Vec<u16>>(),
+        )
     });
     for record in records {
         serde_json::to_writer(&mut out, &record)?;
@@ -771,6 +788,11 @@ mod tests {
             out.push(b'\n');
         }
         out
+    }
+
+    #[test]
+    fn simple_upcase_does_not_expand_characters() {
+        assert_eq!(simple_ntfsish_upcase("aßc"), "AßC");
     }
 
     #[test]

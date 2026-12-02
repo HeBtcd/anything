@@ -17,8 +17,9 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, CreateSymbolicLinkW, DeleteFileW, GetFileInformationByHandle,
-    GetShortPathNameW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, MoveFileExW,
-    BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
+    GetFileInformationByHandleEx, GetShortPathNameW, GetVolumeNameForVolumeMountPointW,
+    GetVolumePathNameW, MoveFileExW, FileStandardInfo, BY_HANDLE_FILE_INFORMATION,
+    FILE_STANDARD_INFO, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
     SYMBOLIC_LINK_FLAG_DIRECTORY,
@@ -138,8 +139,8 @@ fn emit(value: serde_json::Value) {
         Err(poisoned) => poisoned.into_inner(),
     };
     let mut stdout = std::io::stdout().lock();
-    let _ = writeln!(stdout, "{value}");
-    let _ = stdout.flush();
+    writeln!(stdout, "{value}").expect("write lab JSONL event to stdout");
+    stdout.flush().expect("flush lab JSONL event to stdout");
 }
 
 fn emit_event(
@@ -309,25 +310,27 @@ fn count_tree_no_follow(path: &Path) -> Result<u64> {
 }
 
 fn unmount_known_mountpoint(base: &Path) -> Result<()> {
-    let mountpoint = base.join("reparse").join("mountpoint");
-    let Ok((_, is_reparse)) = is_reparse_metadata(&mountpoint) else {
-        return Ok(());
-    };
-    if !is_reparse {
-        return Ok(());
-    }
-    let output = Command::new("mountvol.exe")
-        .arg(&mountpoint)
-        .arg("/d")
-        .output()
-        .context("run mountvol /d")?;
-    if !output.status.success() {
-        bail!(
-            "mountvol /d {} failed: {}{}",
-            mountpoint.display(),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+    for name in ["mountpoint", "mountpoint_b", "mountpoint_c"] {
+        let mountpoint = base.join("reparse").join(name);
+        let Ok((_, is_reparse)) = is_reparse_metadata(&mountpoint) else {
+            continue;
+        };
+        if !is_reparse {
+            continue;
+        }
+        let output = Command::new("mountvol.exe")
+            .arg(&mountpoint)
+            .arg("/d")
+            .output()
+            .context("run mountvol /d")?;
+        if !output.status.success() {
+            bail!(
+                "mountvol /d {} failed: {}{}",
+                mountpoint.display(),
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
     Ok(())
 }
@@ -660,32 +663,44 @@ fn scenario_reparse(base: &Path, cfg: SeedConfig) -> Result<()> {
         }
     }
 
-    let mountpoint = dir.join("mountpoint");
-    fs::create_dir(wp(&mountpoint)).context("create mountpoint backing directory")?;
-    match volume_guid_for_path(base).and_then(|volume| {
-        let output = Command::new("mountvol.exe")
-            .arg(&mountpoint)
-            .arg(&volume)
-            .output()
-            .context("run mountvol")?;
-        if output.status.success() {
-            Ok(volume)
-        } else {
-            Err(anyhow!(
-                "mountvol failed: {}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            ))
-        }
-    }) {
+    match volume_guid_for_path(base) {
         Ok(volume) => {
-            emit_created(cfg.seed, scenario, &mountpoint, "mountpoint");
-            emit_event(cfg.seed, scenario, "mountpoint-target", Some(&mountpoint), "ok", json!({ "volume": volume, "note":"same volume mounted recursively without an extra volume" }));
+            for name in ["mountpoint", "mountpoint_b", "mountpoint_c"] {
+                let mountpoint = dir.join(name);
+                fs::create_dir(wp(&mountpoint)).context("create mountpoint backing directory")?;
+                let output = Command::new("mountvol.exe")
+                    .arg(&mountpoint)
+                    .arg(&volume)
+                    .output()
+                    .context("run mountvol")?;
+                if output.status.success() {
+                    emit_created(cfg.seed, scenario, &mountpoint, "mountpoint");
+                    emit_event(cfg.seed, scenario, "mountpoint-target", Some(&mountpoint), "ok", json!({ "volume": volume, "note":"same volume mounted recursively without an extra volume" }));
+                } else {
+                    let _ = fs::remove_dir(wp(&mountpoint));
+                    emit_event(
+                        cfg.seed,
+                        scenario,
+                        "create",
+                        Some(&mountpoint),
+                        "failed",
+                        json!({
+                            "kind":"mountpoint",
+                            "error": format!("mountvol failed: {}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)),
+                            "note":"mountpoint farm is best-effort without an extra test volume"
+                        }),
+                    );
+                }
+            }
         }
-        Err(err) => {
-            let _ = fs::remove_dir(wp(&mountpoint));
-            emit_event(cfg.seed, scenario, "create", Some(&mountpoint), "failed", json!({ "kind":"mountpoint", "error": err.to_string(), "note":"mountpoint farm is best-effort without an extra test volume" }));
-        }
+        Err(err) => emit_event(
+            cfg.seed,
+            scenario,
+            "create",
+            Some(&dir),
+            "failed",
+            json!({ "kind":"mountpoint-farm", "error": err.to_string(), "note":"mountpoint farm is best-effort without an extra test volume" }),
+        ),
     }
     Ok(())
 }
@@ -768,7 +783,10 @@ fn scenario_frag(base: &Path, cfg: SeedConfig) -> Result<()> {
         paths.push(path);
     }
 
-    let worker_count = thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8).max(2);
+    // Fixed worker fan-out keeps the generated byte pattern deterministic for
+    // a seed across machines; thread timing still intentionally perturbs the
+    // physical allocation order.
+    let worker_count = 4usize.min(cfg.frag_files).max(1);
     let mut handles = Vec::new();
     for worker in 0..worker_count {
         let paths = paths.clone();
@@ -850,6 +868,47 @@ fn scenario_pending_delete(base: &Path, cfg: SeedConfig) -> Result<()> {
     if ok == 0 {
         return Err(os_error("DeleteFileW pending-delete"));
     }
+
+    let mut standard_info: FILE_STANDARD_INFO = unsafe { std::mem::zeroed() };
+    // Unsafe: standard_info is writable storage of the exact class requested.
+    let standard_ok = unsafe {
+        GetFileInformationByHandleEx(
+            owned.0,
+            FileStandardInfo,
+            (&mut standard_info as *mut FILE_STANDARD_INFO).cast(),
+            std::mem::size_of::<FILE_STANDARD_INFO>() as u32,
+        )
+    };
+    if standard_ok == 0 {
+        return Err(os_error("GetFileInformationByHandleEx(FileStandardInfo)"));
+    }
+    let delete_pending = standard_info.DeletePending != 0;
+    if !delete_pending {
+        bail!("DeleteFileW succeeded but FileStandardInfo.DeletePending is false");
+    }
+
+    // While the original handle is still open, a fresh path open observes the
+    // namespace behavior of delete-pending objects. Record the exact OS result
+    // rather than assuming one numbered error.
+    let probe = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            windows_sys::Win32::Storage::FileSystem::OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    let probe_error = if probe == INVALID_HANDLE_VALUE || probe.is_null() {
+        unsafe { GetLastError() }
+    } else {
+        unsafe {
+            CloseHandle(probe);
+        }
+        0
+    };
     emit_event(
         cfg.seed,
         scenario,
@@ -858,6 +917,9 @@ fn scenario_pending_delete(base: &Path, cfg: SeedConfig) -> Result<()> {
         "ok",
         json!({
             "transient": true,
+            "delete_pending_verified": delete_pending,
+            "probe_reopen_os_error": probe_error,
+            "probe_reopen_unexpectedly_succeeded": probe_error == 0,
             "note": "the delete state is observable only while a handle remains open; it cannot persist after seed exits"
         }),
     );
