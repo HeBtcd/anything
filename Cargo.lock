@@ -154,6 +154,14 @@ dependencies = [
 [[package]]
 name = "chaos"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "proptest",
+ "serde",
+ "serde_json",
+ "windows-sys 0.59.0",
+]
 
 [[package]]
 name = "clap"
@@ -211,8 +219,6 @@ version = "0.1.0"
 dependencies = [
  "proptest",
  "serde",
- "serde_json",
- "thiserror",
 ]
 
 [[package]]
