@@ -1,17 +1,15 @@
 use std::sync::Mutex;
 
-use windows_sys::Win32::Foundation::{
-    CloseHandle, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
-};
+use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, ReadFile, SetFilePointerEx, FILE_ATTRIBUTE_NORMAL, FILE_BEGIN,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, ReadFile, SetFilePointerEx, FILE_ATTRIBUTE_NORMAL, FILE_BEGIN, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 
 use crate::error::{Error, Result};
 use crate::ffi::{
-    device_io_control_once, last_os_error, read_i64_le, read_u32_le, read_u64_le,
-    wide_null, NtfsFileRecordInputBuffer, NtfsFileRecordOutputBuffer,
+    device_io_control_once, last_os_error, read_i64_le, read_u32_le, read_u64_le, wide_null,
+    NtfsFileRecordInputBuffer, NtfsFileRecordOutputBuffer, NtfsVolumeDataBuffer,
     FSCTL_GET_NTFS_FILE_RECORD, FSCTL_GET_NTFS_VOLUME_DATA,
 };
 
@@ -144,23 +142,14 @@ impl Volume {
             ));
         }
 
-        let _guard = self
-            .position_lock
-            .lock()
-            .map_err(|_| Error::LockPoisoned)?;
+        let _guard = self.position_lock.lock().map_err(|_| Error::LockPoisoned)?;
 
         let mut new_position = 0i64;
         // SAFETY: `handle` is live because it is owned by self. `new_position`
         // is a valid writable i64 out parameter. The handle is synchronous and
         // the position lock ensures no other safe API call races this seek.
-        let seek_ok = unsafe {
-            SetFilePointerEx(
-                self.handle,
-                offset as i64,
-                &mut new_position,
-                FILE_BEGIN,
-            )
-        };
+        let seek_ok =
+            unsafe { SetFilePointerEx(self.handle, offset as i64, &mut new_position, FILE_BEGIN) };
         if seek_ok == 0 {
             return Err(last_os_error("SetFilePointerEx").into());
         }
@@ -248,7 +237,7 @@ impl Drop for Volume {
 /// Free-function form of `Volume::query_ntfs_volume_data`.
 pub fn query_ntfs_volume_data(volume: &Volume) -> Result<NtfsVolumeData> {
     const OP: &str = "FSCTL_GET_NTFS_VOLUME_DATA";
-    const EXPECTED: usize = 96;
+    const EXPECTED: usize = core::mem::size_of::<NtfsVolumeDataBuffer>();
 
     let mut output = [0u8; EXPECTED];
     let outcome = device_io_control_once::<u8>(
@@ -305,14 +294,17 @@ pub fn fsctl_get_ntfs_file_record(volume: &Volume, frn: u64) -> Result<Vec<u8>> 
 
 /// Fetches a file record with `FSCTL_GET_NTFS_FILE_RECORD`.
 ///
+/// The input value is passed to the kernel verbatim; this thin layer does not
+/// mask off sequence bits. In the live `file_record_frn5_probe` on Windows 11,
+/// requesting ordinal 5 returned output file-reference value 5 rather than a
+/// sequence-qualified USN-style FRN, so callers that hold a full FRN must make
+/// their own ordinal/sequence policy explicit.
+///
 /// The output-prefix pitfall is explicit here: `FileRecordBuffer` begins at
 /// byte offset 12. `sizeof(NTFS_FILE_RECORD_OUTPUT_BUFFER)` is 16 because of
 /// trailing structure alignment, but those four bytes are not part of the
 /// header in front of the payload.
-pub fn fsctl_get_ntfs_file_record_detailed(
-    volume: &Volume,
-    frn: u64,
-) -> Result<NtfsFileRecord> {
+pub fn fsctl_get_ntfs_file_record_detailed(volume: &Volume, frn: u64) -> Result<NtfsFileRecord> {
     const OP: &str = "FSCTL_GET_NTFS_FILE_RECORD";
     let data_offset = core::mem::offset_of!(NtfsFileRecordOutputBuffer, file_record_buffer);
     let header_sizeof = core::mem::size_of::<NtfsFileRecordOutputBuffer>();
@@ -396,24 +388,20 @@ fn normalize_volume_path(input: &str) -> Result<String> {
     }
 
     let chars: Vec<char> = trimmed.chars().collect();
-    let is_letter_colon = chars.len() >= 2
-        && chars[0].is_ascii_alphabetic()
-        && chars[1] == ':';
+    let is_letter_colon = chars.len() >= 2 && chars[0].is_ascii_alphabetic() && chars[1] == ':';
 
     if chars.len() == 1 && chars[0].is_ascii_alphabetic() {
         return Ok(format!("\\\\.\\{}:", chars[0].to_ascii_uppercase()));
     }
-    if is_letter_colon && (chars.len() == 2 || (chars.len() == 3 && matches!(chars[2], '\\' | '/'))) {
+    if is_letter_colon && (chars.len() == 2 || (chars.len() == 3 && matches!(chars[2], '\\' | '/')))
+    {
         return Ok(format!("\\\\.\\{}:", chars[0].to_ascii_uppercase()));
     }
 
     let lower = trimmed.to_ascii_lowercase();
     if let Some(rest) = lower.strip_prefix("\\\\.\\") {
         let rest_chars: Vec<char> = rest.chars().collect();
-        if rest_chars.len() == 2
-            && rest_chars[0].is_ascii_alphabetic()
-            && rest_chars[1] == ':'
-        {
+        if rest_chars.len() == 2 && rest_chars[0].is_ascii_alphabetic() && rest_chars[1] == ':' {
             return Ok(format!("\\\\.\\{}:", rest_chars[0].to_ascii_uppercase()));
         }
     }
@@ -432,12 +420,21 @@ fn normalize_volume_path(input: &str) -> Result<String> {
 mod tests {
     use super::*;
     use crate::ffi::{
-        MftEnumDataV0, MftEnumDataV1, NtfsFileRecordInputBuffer,
-        NtfsFileRecordOutputBuffer, ReadUsnJournalDataV0, ReadUsnJournalDataV1,
+        MftEnumDataV0, MftEnumDataV1, NtfsFileRecordInputBuffer, NtfsFileRecordOutputBuffer,
+        NtfsVolumeDataBuffer, ReadUsnJournalDataV0, ReadUsnJournalDataV1,
     };
 
     #[test]
     fn wdk_layout_sizes_are_stable() {
+        assert_eq!(core::mem::size_of::<NtfsVolumeDataBuffer>(), 96);
+        assert_eq!(
+            core::mem::offset_of!(NtfsVolumeDataBuffer, bytes_per_sector),
+            40
+        );
+        assert_eq!(
+            core::mem::offset_of!(NtfsVolumeDataBuffer, mft_valid_data_length),
+            56
+        );
         assert_eq!(core::mem::size_of::<NtfsFileRecordInputBuffer>(), 8);
         assert_eq!(core::mem::size_of::<NtfsFileRecordOutputBuffer>(), 16);
         assert_eq!(
@@ -452,10 +449,13 @@ mod tests {
         );
         assert_eq!(core::mem::size_of::<MftEnumDataV0>(), 24);
         assert_eq!(core::mem::size_of::<MftEnumDataV1>(), 32);
-        assert_eq!(
-            core::mem::offset_of!(MftEnumDataV1, min_major_version),
-            24
-        );
+        assert_eq!(core::mem::offset_of!(MftEnumDataV1, min_major_version), 24);
+    }
+
+    #[test]
+    fn volume_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Volume>();
     }
 
     #[test]

@@ -40,9 +40,10 @@ impl Uuid {
             if matches!(index, 8 | 13 | 18 | 23) {
                 continue;
             }
-            let value = (byte as char).to_digit(16).ok_or_else(|| {
-                Error::InvalidGuid(original.to_owned())
-            })? as u8;
+            let value = (byte as char)
+                .to_digit(16)
+                .ok_or_else(|| Error::InvalidGuid(original.to_owned()))?
+                as u8;
             nibbles[nibble_index] = value;
             nibble_index += 1;
         }
@@ -78,6 +79,18 @@ impl Uuid {
     }
 }
 
+impl From<[u8; 16]> for Uuid {
+    fn from(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+}
+
+impl From<Uuid> for [u8; 16] {
+    fn from(uuid: Uuid) -> Self {
+        uuid.0
+    }
+}
+
 impl fmt::Display for Uuid {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (index, byte) in self.0.iter().enumerate() {
@@ -93,6 +106,14 @@ impl fmt::Display for Uuid {
 impl fmt::Debug for Uuid {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "Uuid({self})")
+    }
+}
+
+impl core::str::FromStr for Uuid {
+    type Err = Error;
+
+    fn from_str(input: &str) -> Result<Self> {
+        Self::parse(input)
     }
 }
 
@@ -113,11 +134,7 @@ pub fn volume_guid_path(letter: &str) -> Result<String> {
     // writable UTF-16 buffer whose length in characters is supplied exactly.
     // No pointers are retained by the API after the synchronous call.
     let ok = unsafe {
-        GetVolumeNameForVolumeMountPointW(
-            input.as_ptr(),
-            output.as_mut_ptr(),
-            output.len() as u32,
-        )
+        GetVolumeNameForVolumeMountPointW(input.as_ptr(), output.as_mut_ptr(), output.len() as u32)
     };
     if ok == 0 {
         return Err(last_os_error(OP).into());
@@ -143,10 +160,12 @@ fn normalize_mount_point(input: &str) -> Result<String> {
     if chars.len() == 1 && chars[0].is_ascii_alphabetic() {
         return Ok(format!("{}:\\", chars[0].to_ascii_uppercase()));
     }
-    if chars.len() >= 2 && chars[0].is_ascii_alphabetic() && chars[1] == ':' {
-        if chars.len() == 2 || (chars.len() == 3 && matches!(chars[2], '\\' | '/')) {
-            return Ok(format!("{}:\\", chars[0].to_ascii_uppercase()));
-        }
+    if chars.len() >= 2
+        && chars[0].is_ascii_alphabetic()
+        && chars[1] == ':'
+        && (chars.len() == 2 || (chars.len() == 3 && matches!(chars[2], '\\' | '/')))
+    {
+        return Ok(format!("{}:\\", chars[0].to_ascii_uppercase()));
     }
     Err(Error::InvalidVolumePath(input.to_owned()))
 }
@@ -160,7 +179,10 @@ mod tests {
         let uuid = Uuid::parse("{00112233-4455-6677-8899-aabbccddeeff}").unwrap();
         assert_eq!(
             uuid.as_bytes(),
-            &[0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]
+            &[
+                0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+                0xee, 0xff
+            ]
         );
         assert_eq!(uuid.to_string(), "00112233-4455-6677-8899-aabbccddeeff");
         assert_eq!(

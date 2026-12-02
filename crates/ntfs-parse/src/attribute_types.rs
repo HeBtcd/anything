@@ -1,6 +1,6 @@
 use crate::error::{ParseError, Result};
 use crate::file_record::{attributes, Attribute, AttributeForm, AttributeType, FileRecord, FileReference};
-use crate::read::{lossy_utf16, slice, u16_at, u32_at, u64_at, utf16_units};
+use crate::read::{i64_at, lossy_utf16, slice, u16_at, u32_at, u64_at, utf16_units};
 
 /// Correct ntifs.h constants. Note: the workspace CONTRACTS.md prose reverses
 /// these two numeric values; the parser uses the Windows SDK/WDK values and
@@ -12,10 +12,10 @@ pub const IO_REPARSE_TAG_SYMLINK: u32 = 0xa000_000c;
 /// with optional later fields exposed when the resident payload is long enough.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StandardInformation {
-    pub creation_time: u64,
-    pub modification_time: u64,
-    pub mft_change_time: u64,
-    pub access_time: u64,
+    pub creation_time: i64,
+    pub modification_time: i64,
+    pub mft_change_time: i64,
+    pub access_time: i64,
     pub file_attributes: u32,
     pub maximum_versions: Option<u32>,
     pub version_number: Option<u32>,
@@ -36,10 +36,10 @@ pub fn parse_standard_information(value: &[u8]) -> Result<StandardInformation> {
         });
     }
     Ok(StandardInformation {
-        creation_time: u64_at(value, 0x00, "standard information creation time")?,
-        modification_time: u64_at(value, 0x08, "standard information modification time")?,
-        mft_change_time: u64_at(value, 0x10, "standard information MFT change time")?,
-        access_time: u64_at(value, 0x18, "standard information access time")?,
+        creation_time: i64_at(value, 0x00, "standard information creation time")?,
+        modification_time: i64_at(value, 0x08, "standard information modification time")?,
+        mft_change_time: i64_at(value, 0x10, "standard information MFT change time")?,
+        access_time: i64_at(value, 0x18, "standard information access time")?,
         file_attributes: u32_at(value, 0x20, "standard information file attributes")?,
         maximum_versions: if value.len() >= 0x28 {
             Some(u32_at(value, 0x24, "standard information maximum versions")?)
@@ -123,10 +123,10 @@ impl FileNameNamespace {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileNameAttribute {
     pub parent: FileReference,
-    pub creation_time: u64,
-    pub modification_time: u64,
-    pub mft_change_time: u64,
-    pub access_time: u64,
+    pub creation_time: i64,
+    pub modification_time: i64,
+    pub mft_change_time: i64,
+    pub access_time: i64,
     pub allocated_size: u64,
     pub real_size: u64,
     pub flags: u32,
@@ -166,10 +166,10 @@ pub fn parse_file_name(value: &[u8]) -> Result<FileNameAttribute> {
     let name_units = utf16_units(name_bytes)?;
     Ok(FileNameAttribute {
         parent: FileReference::new(u64_at(value, 0x00, "$FILE_NAME parent reference")?),
-        creation_time: u64_at(value, 0x08, "$FILE_NAME creation time")?,
-        modification_time: u64_at(value, 0x10, "$FILE_NAME modification time")?,
-        mft_change_time: u64_at(value, 0x18, "$FILE_NAME MFT change time")?,
-        access_time: u64_at(value, 0x20, "$FILE_NAME access time")?,
+        creation_time: i64_at(value, 0x08, "$FILE_NAME creation time")?,
+        modification_time: i64_at(value, 0x10, "$FILE_NAME modification time")?,
+        mft_change_time: i64_at(value, 0x18, "$FILE_NAME MFT change time")?,
+        access_time: i64_at(value, 0x20, "$FILE_NAME access time")?,
         allocated_size: u64_at(value, 0x28, "$FILE_NAME allocated size")?,
         real_size: u64_at(value, 0x30, "$FILE_NAME real size")?,
         flags: u32_at(value, 0x38, "$FILE_NAME flags")?,
@@ -444,14 +444,24 @@ fn parse_path_target(
         .map_err(|_| ParseError::InvalidReparsePoint("odd-length substitute name"))?;
     let print_name_units = utf16_units(print_bytes)
         .map_err(|_| ParseError::InvalidReparsePoint("odd-length print name"))?;
+    let substitute_name = trim_trailing_nul_units(&substitute_name_units);
+    let print_name = trim_trailing_nul_units(&print_name_units);
     Ok(ReparseTarget {
         kind,
-        substitute_name: lossy_utf16(&substitute_name_units),
+        substitute_name: lossy_utf16(substitute_name),
         substitute_name_units,
-        print_name: lossy_utf16(&print_name_units),
+        print_name: lossy_utf16(print_name),
         print_name_units,
         flags,
     })
+}
+
+fn trim_trailing_nul_units(units: &[u16]) -> &[u16] {
+    let mut end = units.len();
+    while end > 0 && units.get(end - 1).copied() == Some(0) {
+        end -= 1;
+    }
+    units.get(..end).unwrap_or(&[])
 }
 
 impl<'a> Attribute<'a> {

@@ -51,6 +51,10 @@ pub enum SectorFixupStatus {
     SequenceMismatch { expected: u16, actual: u16 },
 }
 
+/// NTFS update-sequence stride. This is fixed at 512 bytes by the on-disk
+/// format, independently of the volume's logical bytes-per-sector value.
+pub const UPDATE_SEQUENCE_STRIDE: usize = 512;
+
 /// A bounds-checked, fixup-decoded FILE record.
 ///
 /// `data` is owned because fixup application is substitutive. If a sector
@@ -64,7 +68,9 @@ pub struct FileRecord {
     pub usa_offset: u16,
     pub usa_count: u16,
     pub usa_sequence_number: u16,
-    pub sector_size: usize,
+    /// Fixed 512-byte update-sequence stride. Kept as a field so callers can
+    /// correlate `fixup_statuses` with byte ranges without external constants.
+    pub fixup_stride: usize,
     pub fixup_statuses: Vec<SectorFixupStatus>,
     pub logfile_sequence_number: u64,
     pub sequence_number: u16,
@@ -87,10 +93,10 @@ impl FileRecord {
     /// match only, replaced by its saved bytes. When false, no fixup validation
     /// or substitution is performed and all sector statuses are `NotApplied`.
     ///
-    /// The sector size is not a separate parameter in the contractual API, so
-    /// it is derived as `record_len / (usa_count - 1)`. The record length is
-    /// preferably the record's allocated-size field when it is internally
-    /// consistent, otherwise the input slice length. Both must divide evenly.
+    /// The update sequence number stride is fixed at 512 bytes by NTFS, so no
+    /// volume sector-size parameter is needed. `usa_count - 1` determines the
+    /// protected record length; extra trailing input bytes are ignored, which
+    /// also makes this function usable on a batch containing concatenated records.
     pub fn parse(input: &[u8], seq_fixup_allowed: bool) -> Result<FileRecord> {
         const FILE_HEADER_MIN: usize = 0x30;
         if input.len() < FILE_HEADER_MIN {
@@ -128,25 +134,47 @@ impl FileRecord {
         let next_attribute_instance = u16_at(input, 0x28, "next attribute instance")?;
         let record_number = u32_at(input, 0x2c, "file record number").ok();
 
-        let record_len = choose_record_len(
-            input.len(),
-            allocated_size,
-            protected_sectors,
-            FILE_HEADER_MIN,
-        )?;
-        let sector_size = record_len / protected_sectors;
-        if !(512..=4096).contains(&sector_size) || !sector_size.is_power_of_two() {
-            return Err(ParseError::InvalidUsa(
-                "record length and USA count do not imply a power-of-two 512..=4096 sector size",
+        let record_len = protected_sectors
+            .checked_mul(UPDATE_SEQUENCE_STRIDE)
+            .ok_or(ParseError::IntegerOverflow("protected FILE record length"))?;
+        if record_len < FILE_HEADER_MIN {
+            return Err(ParseError::InvalidUsa("protected record length is smaller than the FILE header"));
+        }
+        if input.len() < record_len {
+            return Err(ParseError::Truncated {
+                context: "fixup-protected FILE record",
+                offset: 0,
+                needed: record_len,
+                available: input.len(),
+            });
+        }
+        if usize::try_from(allocated_size).ok() != Some(record_len) {
+            return Err(ParseError::InvalidFileRecord(
+                "allocated size does not equal the USA-protected record length",
+            ));
+        }
+        if used_size > allocated_size {
+            return Err(ParseError::InvalidFileRecord(
+                "used size exceeds allocated record size",
             ));
         }
 
+        if usa_offset % 2 != 0 {
+            return Err(ParseError::InvalidUsa("USA offset is not USHORT-aligned"));
+        }
         let usa_len = usize::from(usa_count)
             .checked_mul(2)
             .ok_or(ParseError::IntegerOverflow("USA byte length"))?;
         let usa_end = usize::from(usa_offset)
             .checked_add(usa_len)
             .ok_or(ParseError::IntegerOverflow("USA end offset"))?;
+        // MULTI_SECTOR_HEADER requires the array to end before the final
+        // USHORT of the first 512-byte stride (bytes 510..512).
+        if usa_end > UPDATE_SEQUENCE_STRIDE - 2 {
+            return Err(ParseError::InvalidUsa(
+                "USA overlaps the first protected sector trailer",
+            ));
+        }
         if usa_end > record_len {
             return Err(ParseError::Truncated {
                 context: "update sequence array",
@@ -177,7 +205,7 @@ impl FileRecord {
 
             let trailer_offset = sector_index
                 .checked_add(1)
-                .and_then(|n| n.checked_mul(sector_size))
+                .and_then(|n| n.checked_mul(UPDATE_SEQUENCE_STRIDE))
                 .and_then(|n| n.checked_sub(2))
                 .ok_or(ParseError::IntegerOverflow("sector trailer offset"))?;
             let actual = u16_at(&data, trailer_offset, "sector fixup trailer")?;
@@ -224,7 +252,7 @@ impl FileRecord {
             usa_offset,
             usa_count,
             usa_sequence_number,
-            sector_size,
+            fixup_stride: UPDATE_SEQUENCE_STRIDE,
             fixup_statuses,
             logfile_sequence_number,
             sequence_number,
@@ -254,32 +282,20 @@ impl FileRecord {
         self.flags & 0x0002 != 0
     }
 
+    /// Alias using the contract vocabulary for `sequence_number`.
+    pub fn sequence(&self) -> u16 {
+        self.sequence_number
+    }
+
+    /// Alias using the contract spelling for `hard_link_count`.
+    pub fn hardlink_count(&self) -> u16 {
+        self.hard_link_count
+    }
+
     /// True when the base file record reference is nonzero.
     pub fn is_extension_record(&self) -> bool {
         self.base_frn.is_some()
     }
-}
-
-fn choose_record_len(
-    input_len: usize,
-    allocated_size: u32,
-    protected_sectors: usize,
-    minimum: usize,
-) -> Result<usize> {
-    let allocated = usize::try_from(allocated_size).unwrap_or(usize::MAX);
-    if allocated >= minimum
-        && allocated <= input_len
-        && protected_sectors != 0
-        && allocated % protected_sectors == 0
-    {
-        return Ok(allocated);
-    }
-    if input_len >= minimum && protected_sectors != 0 && input_len % protected_sectors == 0 {
-        return Ok(input_len);
-    }
-    Err(ParseError::InvalidUsa(
-        "neither allocated size nor input length is divisible by the protected sector count",
-    ))
 }
 
 /// NTFS attribute type codes. `Other` preserves unknown or future type codes.
@@ -372,8 +388,10 @@ pub struct NonResidentAttribute<'a> {
     pub allocated_size: u64,
     pub real_size: u64,
     pub initialized_size: u64,
-    /// Present only when the attribute length includes the optional compressed
-    /// size field at offset 0x40.
+    /// Optional total allocated/compressed size field at offset 0x40. Public
+    /// documentation disagrees on the exact sparse-file semantics; this parser
+    /// exposes it for the first segment of compression-layout attributes and
+    /// otherwise leaves the bytes only in the backing record.
     pub compressed_size: Option<u64>,
     pub data_runs: &'a [u8],
 }
@@ -444,13 +462,18 @@ where
     };
 
     let mut pos = first;
+    let mut saw_end_marker = false;
     while pos < end {
         let remaining = end - pos;
         if remaining < 4 {
-            break;
+            return Err(ParseError::InvalidAttribute {
+                offset: pos,
+                reason: "trailing attribute bytes too short for end marker",
+            });
         }
         let type_code = u32_at(data, pos, "attribute type")?;
         if type_code == 0xffff_ffff {
+            saw_end_marker = true;
             break;
         }
 
@@ -494,6 +517,12 @@ where
         let flags = u16_at(attr, 0x0c, "attribute flags")?;
         let instance = u16_at(attr, 0x0e, "attribute instance")?;
 
+        // The base non-resident fixed header is always 0x40 bytes. The
+        // optional compressed/total-size field at 0x40 is validated after the
+        // VCN and compression fields have been read; it is not part of the
+        // minimum header for every compressed segment.
+        let fixed_header_len = if non_resident { 0x40 } else { 0x18 };
+        let mut name_range = None;
         let name_units = if name_length_chars == 0 {
             Vec::new()
         } else {
@@ -501,17 +530,21 @@ where
                 .checked_mul(2)
                 .ok_or(ParseError::IntegerOverflow("attribute name byte length"))?;
             let name_start = usize::from(name_offset);
-            if name_start < 0x10 {
+            if name_start < fixed_header_len {
                 return Err(ParseError::InvalidAttribute {
                     offset: pos,
-                    reason: "attribute name overlaps the common header",
+                    reason: "attribute name overlaps the fixed attribute header",
                 });
             }
+            let name_end = name_start
+                .checked_add(name_bytes_len)
+                .ok_or(ParseError::IntegerOverflow("attribute name end"))?;
             let name_bytes = slice(attr, name_start, name_bytes_len, "attribute UTF-16 name")
                 .map_err(|_| ParseError::InvalidAttribute {
                     offset: pos,
                     reason: "attribute name is outside the attribute",
                 })?;
+            name_range = Some((name_start, name_end));
             utf16_units(name_bytes)?
         };
         let name = if name_units.is_empty() && name_length_chars == 0 {
@@ -529,24 +562,57 @@ where
             }
             let lowest_vcn = u64_at(attr, 0x10, "lowest VCN")?;
             let highest_vcn = u64_at(attr, 0x18, "highest VCN")?;
-            if highest_vcn < lowest_vcn {
+            // VCN fields are signed on disk even though they are exposed as
+            // bit-exact u64 values. In particular, an empty extent can use -1.
+            if (highest_vcn as i64) < (lowest_vcn as i64) {
                 return Err(ParseError::InvalidAttribute {
                     offset: pos,
                     reason: "highest VCN is lower than lowest VCN",
                 });
             }
             let data_runs_offset = u16_at(attr, 0x20, "data runs offset")?;
-            if usize::from(data_runs_offset) < 0x40 || usize::from(data_runs_offset) > attr_len {
+            if usize::from(data_runs_offset) < fixed_header_len || usize::from(data_runs_offset) > attr_len {
                 return Err(ParseError::InvalidAttribute {
                     offset: pos,
                     reason: "data runs offset overlaps the header or is outside the attribute",
                 });
             }
+            if let Some((name_start, name_end)) = name_range {
+                let runs_start = usize::from(data_runs_offset);
+                if name_start < attr_len && runs_start < name_end {
+                    return Err(ParseError::InvalidAttribute {
+                        offset: pos,
+                        reason: "attribute name overlaps non-resident data runs",
+                    });
+                }
+            }
             let compression_unit = u16_at(attr, 0x22, "compression unit")?;
             let allocated_size = u64_at(attr, 0x28, "non-resident allocated size")?;
             let real_size = u64_at(attr, 0x30, "non-resident real size")?;
             let initialized_size = u64_at(attr, 0x38, "non-resident initialized size")?;
-            let compressed_size = if attr_len >= 0x48 {
+            // The field at 0x40 is the total allocated/compressed size only on
+            // the first segment (lowest VCN zero) of a compressed attribute.
+            // Compression methods occupy the low byte of the flags, so test the
+            // documented mask rather than only bit zero. Sparse-only handling is
+            // ambiguous in public documentation, so sparse by itself does not
+            // trigger this layout choice; the raw bytes remain available through
+            // the attribute slice in the caller's record.
+            let has_compression_layout = flags & 0x00ff != 0 || compression_unit != 0;
+            let compressed_size = if has_compression_layout && lowest_vcn == 0 {
+                if attr_len < 0x48 || usize::from(data_runs_offset) < 0x48 {
+                    return Err(ParseError::InvalidAttribute {
+                        offset: pos,
+                        reason: "compressed first segment lacks room for compressed-size field",
+                    });
+                }
+                if let Some((name_start, _)) = name_range {
+                    if name_start < 0x48 {
+                        return Err(ParseError::InvalidAttribute {
+                            offset: pos,
+                            reason: "attribute name overlaps compressed-size field",
+                        });
+                    }
+                }
                 Some(u64_at(attr, 0x40, "non-resident compressed size")?)
             } else {
                 None
@@ -597,6 +663,14 @@ where
                     reason: "resident value extends beyond the attribute",
                 });
             }
+            if let Some((name_start, name_end)) = name_range {
+                if value_len != 0 && name_start < value_end && value_start < name_end {
+                    return Err(ParseError::InvalidAttribute {
+                        offset: pos,
+                        reason: "resident value overlaps attribute name",
+                    });
+                }
+            }
             let indexed_flag = *slice(attr, 0x16, 1, "resident indexed flag")?
                 .first()
                 .ok_or(ParseError::InvalidAttribute {
@@ -630,6 +704,12 @@ where
         pos = attr_end;
     }
 
+    if !saw_end_marker {
+        return Err(ParseError::InvalidAttribute {
+            offset: end,
+            reason: "attribute sequence has no 0xffffffff end marker",
+        });
+    }
     Ok(())
 }
 

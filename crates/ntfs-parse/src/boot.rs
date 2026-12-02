@@ -106,6 +106,11 @@ impl BootSector {
             boot_signature,
         })
     }
+
+    /// Alias using the NTFS metadata-file spelling `$MFTMirr`.
+    pub fn mftmirr_lcn(&self) -> u64 {
+        self.mft_mirror_lcn
+    }
 }
 
 fn derive_ntfs_record_size(encoded: i8, cluster_size: u32, what: &'static str) -> Result<u32> {

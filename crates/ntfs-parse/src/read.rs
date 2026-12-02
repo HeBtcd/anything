@@ -25,17 +25,9 @@ pub(crate) fn u16_at(data: &[u8], offset: usize, context: &'static str) -> Resul
     Ok(u16::from_le_bytes([b[0], b[1]]))
 }
 
-pub(crate) fn i16_at(data: &[u8], offset: usize, context: &'static str) -> Result<i16> {
-    Ok(u16_at(data, offset, context)? as i16)
-}
-
 pub(crate) fn u32_at(data: &[u8], offset: usize, context: &'static str) -> Result<u32> {
     let b = slice(data, offset, 4, context)?;
     Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-}
-
-pub(crate) fn i32_at(data: &[u8], offset: usize, context: &'static str) -> Result<i32> {
-    Ok(u32_at(data, offset, context)? as i32)
 }
 
 pub(crate) fn u64_at(data: &[u8], offset: usize, context: &'static str) -> Result<u64> {
@@ -49,22 +41,16 @@ pub(crate) fn i64_at(data: &[u8], offset: usize, context: &'static str) -> Resul
     Ok(u64_at(data, offset, context)? as i64)
 }
 
-pub(crate) fn u128_at(data: &[u8], offset: usize, context: &'static str) -> Result<u128> {
-    let b = slice(data, offset, 16, context)?;
-    let mut out = [0u8; 16];
-    out.copy_from_slice(b);
-    Ok(u128::from_le_bytes(out))
-}
 
 pub(crate) fn utf16_units(bytes: &[u8]) -> Result<Vec<u16>> {
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return Err(ParseError::InvalidAttributePayload(
             "odd-length UTF-16 byte string",
         ));
     }
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
-        out.push(u16::from_le_bytes([pair[0], pair[1]]));
+    for pair in bytes.as_chunks::<2>().0 {
+        out.push(u16::from_le_bytes(*pair));
     }
     Ok(out)
 }

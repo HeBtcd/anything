@@ -33,6 +33,25 @@ pub(crate) fn last_os_error(operation: &'static str) -> OsError {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
+pub(crate) struct NtfsVolumeDataBuffer {
+    pub volume_serial_number: i64,
+    pub number_sectors: i64,
+    pub total_clusters: i64,
+    pub free_clusters: i64,
+    pub total_reserved: i64,
+    pub bytes_per_sector: u32,
+    pub bytes_per_cluster: u32,
+    pub bytes_per_file_record_segment: u32,
+    pub clusters_per_file_record_segment: u32,
+    pub mft_valid_data_length: i64,
+    pub mft_start_lcn: i64,
+    pub mft2_start_lcn: i64,
+    pub mft_zone_start: i64,
+    pub mft_zone_end: i64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct NtfsFileRecordInputBuffer {
     pub file_reference_number: i64,
 }

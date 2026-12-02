@@ -4,7 +4,7 @@ use thiserror::Error;
 ///
 /// `code` is the verbatim `GetLastError` value. This crate never remaps,
 /// retries, or hides these errors.
-#[derive(Debug, Clone, Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("{operation} failed with OS error {code}: {message}")]
 pub struct OsError {
     pub operation: &'static str,
@@ -42,10 +42,7 @@ pub enum Error {
     },
 
     #[error("buffer for {operation} is too large for the Win32 API: {len} bytes")]
-    BufferTooLarge {
-        operation: &'static str,
-        len: usize,
-    },
+    BufferTooLarge { operation: &'static str, len: usize },
 
     #[error("{operation} returned {returned} bytes, but at least {expected_at_least} bytes are required")]
     TruncatedOutput {

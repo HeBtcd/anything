@@ -327,9 +327,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "serde",
  "serde_json",
- "thiserror",
  "windows-sys 0.59.0",
 ]
 
@@ -348,6 +346,12 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 [[package]]
 name = "mcp"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "proptest",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "memchr"
