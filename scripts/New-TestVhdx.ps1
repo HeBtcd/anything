@@ -45,7 +45,7 @@ function Get-VolumeGuidAccessPath {
     param([Parameter(Mandatory=$true)]$Partition)
     foreach ($candidate in @($Partition.AccessPaths)) {
         if ([string]::IsNullOrWhiteSpace($candidate)) { continue }
-        if ($candidate -like '\\?\Volume{*}') {
+        if ($candidate.StartsWith('\\?\Volume{', [System.StringComparison]::OrdinalIgnoreCase)) {
             if ($candidate.EndsWith("\")) { return $candidate }
             return ($candidate + "\")
         }
@@ -204,13 +204,13 @@ if ($null -eq $partition) {
 $volume = $null
 try { $volume = $partition | Get-Volume -ErrorAction Stop } catch { $volume = $null }
 if ($null -eq $volume -or [string]::IsNullOrWhiteSpace($volume.FileSystem) -or $volume.FileSystem -ieq "RAW") {
-    $volume = $partition | Format-Volume -FileSystem NTFS -NewFileSystemLabel "NTFSAGENTLAB" -Force -Confirm:$false -ErrorAction Stop
+    $volume = $partition | Format-Volume -FileSystem NTFS -NewFileSystemLabel "NTFSAGENTLAB" -ShortFileNameSupport $true -Force -Confirm:$false -ErrorAction Stop
 }
 elseif ($volume.FileSystem -ine "NTFS") {
     if (-not $Force) {
         throw "Volume in $VhdxPath is $($volume.FileSystem), not NTFS. Refusing to format without -Force."
     }
-    $volume = $partition | Format-Volume -FileSystem NTFS -NewFileSystemLabel "NTFSAGENTLAB" -Force -Confirm:$false -ErrorAction Stop
+    $volume = $partition | Format-Volume -FileSystem NTFS -NewFileSystemLabel "NTFSAGENTLAB" -ShortFileNameSupport $true -Force -Confirm:$false -ErrorAction Stop
 }
 
 Start-Sleep -Milliseconds 500

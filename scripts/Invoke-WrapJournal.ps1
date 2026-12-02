@@ -24,6 +24,34 @@ function Get-NormalizedAccessPath {
     return $full
 }
 
+function Find-PartitionByAccessPath {
+    param([Parameter(Mandatory=$true)][string]$AccessPath)
+    $wanted = Get-NormalizedAccessPath $AccessPath
+    foreach ($partition in @(Get-Partition -ErrorAction SilentlyContinue)) {
+        foreach ($candidate in @($partition.AccessPaths)) {
+            if ([string]::IsNullOrWhiteSpace($candidate)) { continue }
+            $normalized = $candidate
+            if (-not $normalized.EndsWith("\")) { $normalized += "\" }
+            if ($normalized -ieq $wanted) {
+                Write-Output $partition
+                break
+            }
+        }
+    }
+}
+
+function Get-VolumeGuidAccessPath {
+    param([Parameter(Mandatory=$true)]$Partition)
+    foreach ($candidate in @($Partition.AccessPaths)) {
+        if ([string]::IsNullOrWhiteSpace($candidate)) { continue }
+        if ($candidate.StartsWith('\\?\Volume{', [System.StringComparison]::OrdinalIgnoreCase)) {
+            if ($candidate.EndsWith("\")) { return $candidate }
+            return ($candidate + "\")
+        }
+    }
+    throw "Partition DiskNumber=$($Partition.DiskNumber) PartitionNumber=$($Partition.PartitionNumber) has no volume GUID access path."
+}
+
 function Get-UsnJournalState {
     param([Parameter(Mandatory=$true)][string]$VolumePath)
     $text = & fsutil.exe usn queryjournal $VolumePath 2>&1 | Out-String
@@ -71,6 +99,11 @@ $volume = Get-NormalizedAccessPath $MountDir
 if (-not (Test-Path -LiteralPath $volume)) {
     throw "MountDir $volume does not exist. Run New-TestVhdx.ps1 first."
 }
+$mountedPartition = @(Find-PartitionByAccessPath -AccessPath $volume | Select-Object -First 1)
+if ($mountedPartition.Count -eq 0) {
+    throw "$volume is not an active volume mountpoint. Run New-TestVhdx.ps1 first."
+}
+$fsutilVolume = Get-VolumeGuidAccessPath -Partition $mountedPartition[0]
 
 $work = Join-Path $volume "wrap-journal-churn"
 if (Test-Path -LiteralPath $work) {
@@ -78,14 +111,14 @@ if (Test-Path -LiteralPath $work) {
 }
 New-Item -ItemType Directory -Path $work -Force | Out-Null
 
-$initial = Get-UsnJournalState -VolumePath $volume
+$initial = Get-UsnJournalState -VolumePath $fsutilVolume
 
 # Create one sentinel after the initial watermark so the pre-wrap readjournal
 # probe is known to have data available at or after initial.FirstUsn.
 $sentinel = Join-Path $work "sentinel.bin"
 [System.IO.File]::WriteAllText($sentinel, "sentinel")
 [System.IO.File]::Delete($sentinel)
-$beforeProbe = Invoke-ReadJournalProbe -VolumePath $volume -StartUsn $initial.FirstUsn
+$beforeProbe = Invoke-ReadJournalProbe -VolumePath $fsutilVolume -StartUsn $initial.FirstUsn
 
 $started = Get-Date
 $deadline = $started.AddSeconds($TimeoutSeconds)
@@ -104,14 +137,14 @@ while ((Get-Date) -lt $deadline) {
         [System.IO.File]::AppendAllText($b, " more")
         [System.IO.File]::Delete($b)
     }
-    $final = Get-UsnJournalState -VolumePath $volume
+    $final = Get-UsnJournalState -VolumePath $fsutilVolume
     if ($final.FirstUsn -gt $initial.FirstUsn) {
         $wrapped = $true
         break
     }
 }
 
-$afterProbe = Invoke-ReadJournalProbe -VolumePath $volume -StartUsn $initial.FirstUsn
+$afterProbe = Invoke-ReadJournalProbe -VolumePath $fsutilVolume -StartUsn $initial.FirstUsn
 if (-not $KeepChurnFiles) {
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction Stop
 }
@@ -123,6 +156,7 @@ if (-not $wrapped) {
 [pscustomobject]@{
     Status = "ok"
     MountDir = $volume
+    JournalVolumePath = $fsutilVolume
     Operations = $counter
     ElapsedSeconds = [Math]::Round(((Get-Date) - $started).TotalSeconds, 3)
     Initial = $initial

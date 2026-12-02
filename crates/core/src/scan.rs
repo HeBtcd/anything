@@ -271,14 +271,54 @@ fn process_record(
     index.upsert_record(frn, &data);
     outcome.in_use += 1;
 
-    // $UpCase lives at fixed record 10
+    // $UpCase lives at fixed record 10. Its $DATA is 128 KiB and therefore
+    // almost always NON-resident on real volumes: reading only the resident
+    // form silently falls back to identity folding and corrupts every
+    // case-insensitive comparison. Both forms must be handled; the table
+    // bytes are file content at volume-LCN positions, not MFT-relative.
     if recno == 10 {
         if let Ok(attrs) = ntfs_parse::attributes(&parsed) {
             for attr in &attrs {
-                if attr.attribute_type == AttributeType::Data && attr.name.is_none() {
-                    if let Some(v) = attr.resident_value() {
-                        if let Ok(t) = UpCaseTable::parse(v) {
-                            *upcase = t;
+                if attr.attribute_type != AttributeType::Data || attr.name.is_some() {
+                    continue;
+                }
+                if let Some(v) = attr.resident_value() {
+                    if let Ok(t) = UpCaseTable::parse(v) {
+                        *upcase = t;
+                    }
+                } else if let Some(nr) = attr.non_resident() {
+                    if let Ok(runs) = decode(nr.data_runs) {
+                        let want = nr.real_size as usize;
+                        let mut buf = vec![0u8; want];
+                        let mut written = 0usize;
+                        let mut io_ok = true;
+                        for run in &runs {
+                            if written >= want {
+                                break;
+                            }
+                            let run_bytes = (run.length * cluster) as usize;
+                            let Some(lcn) = run.lcn else {
+                                // sparse holes are zeros; buf is zero-init
+                                written += run_bytes.min(want - written);
+                                continue;
+                            };
+                            // the table is small and contiguous on real
+                            // volumes; raw-volume reads need sector-aligned
+                            // offsets which cluster positions satisfy
+                            let take = run_bytes.min(want - written);
+                            if vol
+                                .read_exact_at(lcn * cluster, &mut buf[written..written + take])
+                                .is_err()
+                            {
+                                io_ok = false;
+                                break;
+                            }
+                            written += take;
+                        }
+                        if io_ok && written >= ntfs_parse::UPCASE_BYTE_LEN {
+                            if let Ok(t) = UpCaseTable::parse(&buf) {
+                                *upcase = t;
+                            }
                         }
                     }
                 }

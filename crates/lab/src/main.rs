@@ -264,7 +264,7 @@ fn is_reparse_metadata(path: &Path) -> Result<(bool, bool)> {
         .with_context(|| format!("symlink_metadata {}", path.display()))?;
     let attrs = metadata.file_attributes();
     Ok((
-        metadata.is_dir(),
+        (attrs & WIN32_FILE_ATTRIBUTE_DIRECTORY) != 0,
         (attrs & WIN32_FILE_ATTRIBUTE_REPARSE_POINT) != 0,
     ))
 }
@@ -277,14 +277,15 @@ fn remove_tree_no_follow(path: &Path) -> Result<()> {
         Err(err) => return Err(err).with_context(|| format!("metadata {}", path.display())),
     };
     let attrs = metadata.file_attributes();
-    let is_plain_dir = metadata.is_dir() && (attrs & WIN32_FILE_ATTRIBUTE_REPARSE_POINT) == 0;
+    let is_dir = (attrs & WIN32_FILE_ATTRIBUTE_DIRECTORY) != 0;
+    let is_plain_dir = is_dir && (attrs & WIN32_FILE_ATTRIBUTE_REPARSE_POINT) == 0;
     if is_plain_dir {
         for entry in fs::read_dir(&extended).with_context(|| format!("read_dir {}", path.display()))? {
             let entry = entry?;
             remove_tree_no_follow(&entry.path())?;
         }
         fs::remove_dir(&extended).with_context(|| format!("remove_dir {}", path.display()))?;
-    } else if metadata.is_dir() {
+    } else if is_dir {
         fs::remove_dir(&extended).with_context(|| format!("remove reparse directory {}", path.display()))?;
     } else {
         fs::remove_file(&extended).with_context(|| format!("remove_file {}", path.display()))?;
@@ -297,7 +298,9 @@ fn count_tree_no_follow(path: &Path) -> Result<u64> {
         .with_context(|| format!("count metadata {}", path.display()))?;
     let attrs = metadata.file_attributes();
     let mut count = 1u64;
-    if metadata.is_dir() && (attrs & WIN32_FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+    let is_plain_dir = (attrs & WIN32_FILE_ATTRIBUTE_DIRECTORY) != 0
+        && (attrs & WIN32_FILE_ATTRIBUTE_REPARSE_POINT) == 0;
+    if is_plain_dir {
         for entry in fs::read_dir(wp(path)).with_context(|| format!("count read_dir {}", path.display()))? {
             count += count_tree_no_follow(&entry?.path())?;
         }
@@ -915,7 +918,7 @@ fn churn_writer(root: PathBuf, writer: usize, seed: u64, stop: Arc<AtomicBool>) 
         emit_churn_event(seed, writer, 0, "setup", &base, "error", Some(err.to_string()));
         return;
     }
-    let mut prng = XorShift64(seed ^ ((writer as u64 + 1) * 0x9e37_79b9_7f4a_7c15));
+    let mut prng = XorShift64(seed ^ ((writer as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
     if prng.0 == 0 {
         prng.0 = 0xfeed_face_cafe_beef;
     }
@@ -1000,20 +1003,26 @@ fn run_churn(root: PathBuf, duration_secs: u64, seed: u64, writers: usize) -> Re
         thread::sleep(Duration::from_millis(20));
     }
     stop.store(true, Ordering::Relaxed);
+    let mut panicked = 0usize;
     for handle in handles {
         if handle.join().is_err() {
-            eprintln!("lab: warning: a churn writer panicked");
+            panicked += 1;
         }
     }
+    let status = if panicked == 0 { "ok" } else { "error" };
     emit(json!({
         "seed": seed,
         "scenario": "churn",
         "op": "churn-complete",
         "path": root.display().to_string(),
-        "status": "ok",
+        "status": status,
         "duration_secs": duration_secs,
         "writers": writers,
+        "panicked_writers": panicked,
     }));
+    if panicked != 0 {
+        bail!("{panicked} churn writer(s) panicked");
+    }
     Ok(())
 }
 
