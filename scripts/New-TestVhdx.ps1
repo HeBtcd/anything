@@ -41,6 +41,18 @@ function Find-PartitionByAccessPath {
     }
 }
 
+function Get-VolumeGuidAccessPath {
+    param([Parameter(Mandatory=$true)]$Partition)
+    foreach ($candidate in @($Partition.AccessPaths)) {
+        if ([string]::IsNullOrWhiteSpace($candidate)) { continue }
+        if ($candidate -like '\\?\Volume{*}') {
+            if ($candidate.EndsWith("\")) { return $candidate }
+            return ($candidate + "\")
+        }
+    }
+    throw "Partition DiskNumber=$($Partition.DiskNumber) PartitionNumber=$($Partition.PartitionNumber) has no volume GUID access path."
+}
+
 function Invoke-DiskpartText {
     param([Parameter(Mandatory=$true)][string]$Text)
     $temp = Join-Path $env:TEMP ("ntfs-agent-diskpart-" + [guid]::NewGuid().ToString("N") + ".txt")
@@ -231,7 +243,10 @@ $journalState = $null
 if ($JournalMB -gt 0) {
     $maximum = [uint64]$JournalMB * 1MB
     $allocation = [uint64]([Math]::Max(64KB, [Math]::Min(1MB, [int64]($maximum / 8))))
-    $journalState = Set-UsnJournalSize -VolumePath $MountAccessPath -MaximumSize $maximum -AllocationDelta $allocation
+    # fsutil accepts directory mountpoints for some query operations but is
+    # inconsistent for create/delete. Use the canonical volume GUID path.
+    $journalVolumePath = Get-VolumeGuidAccessPath -Partition $mounted[0]
+    $journalState = Set-UsnJournalSize -VolumePath $journalVolumePath -MaximumSize $maximum -AllocationDelta $allocation
 }
 
 [pscustomobject]@{

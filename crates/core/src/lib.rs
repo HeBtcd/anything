@@ -6,3 +6,4 @@ pub mod extract;
 pub mod query;
 pub mod scan;
 pub mod watermark;
+pub mod tail;
