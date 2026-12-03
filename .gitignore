@@ -1,0 +1,6 @@
+/target
+/fixtures/*.bin
+
+__pycache__/
+.anything-bench-tree/
+benchmark-results.json

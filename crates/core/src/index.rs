@@ -1,0 +1,557 @@
+use crate::intern::Interner;
+
+pub fn frn_slot(frn: u64) -> usize {
+    (frn & 0x0000_FFFF_FFFF_FFFF) as usize
+}
+pub fn frn_seq(frn: u64) -> u16 {
+    (frn >> 48) as u16
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Namespace {
+    Posix,
+    Win32,
+    Dos,
+    Win32AndDos,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Link {
+    pub parent: u32,
+    pub name: u32,
+}
+
+pub const NO_LINK: u32 = u32::MAX;
+
+macro_rules! bitflags_like {
+    ($(#[$outer:meta])* pub struct $name:ident: $t:ty { $(const $c:ident = $v:expr;)* }) => {
+        $(#[$outer])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+        pub struct $name(pub $t);
+        impl $name {
+            $(pub const $c: Self = Self($v);)*
+            pub fn contains(self, other: Self) -> bool { self.0 & other.0 != 0 }
+            pub fn set(&mut self, other: Self, on: bool) {
+                if on { self.0 |= other.0 } else { self.0 &= !other.0 }
+            }
+        }
+    };
+    () => {};
+}
+
+bitflags_like! {
+    pub struct NodeFlags: u8 {
+        const IN_USE = 1;
+        const IS_DIR = 2;
+        const REPARSE = 4;
+        const META_STALE = 8;
+        const EXTENSION = 16;
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Node {
+    pub size: u64,
+    pub created: i64,
+    pub modified: i64,
+    pub parent: u32,
+    pub name: u32,
+    pub attrs: u32,
+    pub sequence: u16,
+    pub flags: NodeFlags,
+}
+
+impl Default for Node {
+    fn default() -> Self {
+        Node {
+            size: 0,
+            created: 0,
+            modified: 0,
+            parent: NO_LINK,
+            name: 0,
+            attrs: 0,
+            sequence: 0,
+            flags: NodeFlags::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct IndexEvent {
+    pub usn: i64,
+    pub frn: u64,
+    pub parent_frn: u64,
+    pub name: Vec<u16>,
+    pub kind: EventKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EventKind {
+    Create,
+    Delete,
+    RenameOld,
+    RenameNew,
+    Modify,
+    HardlinkChange,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RecordData {
+    pub is_dir: bool,
+    pub attrs: u32,
+    pub size: u64,
+    pub created: i64,
+    pub modified: i64,
+    pub reparse_tag: u32,
+    pub names: Vec<(u64, Vec<u16>, u8)>,
+}
+
+pub struct Index {
+    nodes: Vec<Node>,
+    pub names: Interner,
+    pub scan_start_usn: i64,
+    extra_links: std::collections::HashMap<u32, Box<[Link]>>,
+    reparse_tags: std::collections::HashMap<u32, u32>,
+    usn_overrides: std::collections::HashMap<u32, i64>,
+    name_first_slot: Vec<u32>,
+    name_extra_slots: std::collections::HashMap<u32, Vec<u32>>,
+}
+
+impl Index {
+    pub fn new(scan_start_usn: i64) -> Self {
+        Index {
+            nodes: Vec::new(),
+            names: Interner::default(),
+            scan_start_usn,
+            extra_links: std::collections::HashMap::new(),
+            reparse_tags: std::collections::HashMap::new(),
+            usn_overrides: std::collections::HashMap::new(),
+            name_first_slot: Vec::new(),
+            name_extra_slots: std::collections::HashMap::new(),
+        }
+    }
+
+    pub fn reparse_tag_of(&self, slot: usize) -> u32 {
+        self.reparse_tags.get(&(slot as u32)).copied().unwrap_or(0)
+    }
+
+    fn last_usn_of(&self, slot: usize) -> i64 {
+        self.usn_overrides
+            .get(&(slot as u32))
+            .copied()
+            .unwrap_or(self.scan_start_usn)
+    }
+
+    fn set_last_usn(&mut self, slot: usize, usn: i64) {
+        self.usn_overrides.insert(slot as u32, usn);
+    }
+
+    fn ensure_slot(&mut self, slot: usize) {
+        if slot >= self.nodes.len() {
+            self.nodes.resize(slot + 1, Node::default());
+        }
+    }
+
+    fn index_link_name(&mut self, slot: usize, name: u32) {
+        let slot32 = slot as u32;
+        let name_index = name as usize;
+        if self.name_first_slot.len() <= name_index {
+            self.name_first_slot.resize(name_index + 1, NO_LINK);
+        }
+        let first = self.name_first_slot[name_index];
+        if first == NO_LINK {
+            self.name_first_slot[name_index] = slot32;
+        } else if first != slot32 {
+            let slots = self.name_extra_slots.entry(name).or_default();
+            if !slots.contains(&slot32) {
+                slots.push(slot32);
+            }
+        }
+    }
+
+    fn unindex_link_name(&mut self, slot: usize, name: u32) {
+        let slot32 = slot as u32;
+        let name_index = name as usize;
+        if self.name_first_slot.get(name_index).copied() == Some(slot32) {
+            let replacement = self.name_extra_slots.get_mut(&name).and_then(|slots| {
+                if slots.is_empty() {
+                    None
+                } else {
+                    Some(slots.remove(0))
+                }
+            });
+            if let Some(replacement) = replacement {
+                if self
+                    .name_extra_slots
+                    .get(&name)
+                    .is_some_and(|slots| slots.is_empty())
+                {
+                    self.name_extra_slots.remove(&name);
+                }
+                self.name_first_slot[name_index] = replacement;
+            } else {
+                self.name_extra_slots.remove(&name);
+                self.name_first_slot[name_index] = NO_LINK;
+            }
+            return;
+        }
+        let mut remove_entry = false;
+        if let Some(slots) = self.name_extra_slots.get_mut(&name) {
+            slots.retain(|&candidate| candidate != slot32);
+            remove_entry = slots.is_empty();
+        }
+        if remove_entry {
+            self.name_extra_slots.remove(&name);
+        }
+    }
+
+    pub fn slots_for_name(&self, name: u32, out: &mut Vec<usize>) {
+        if let Some(&first) = self.name_first_slot.get(name as usize) {
+            if first != NO_LINK {
+                out.push(first as usize);
+                if let Some(slots) = self.name_extra_slots.get(&name) {
+                    out.extend(slots.iter().map(|&slot| slot as usize));
+                }
+            }
+        }
+    }
+
+    pub fn shrink_to_fit(&mut self) {
+        self.nodes.shrink_to_fit();
+        self.names.shrink_to_fit();
+        self.extra_links.shrink_to_fit();
+        self.reparse_tags.shrink_to_fit();
+        self.usn_overrides.shrink_to_fit();
+        self.name_first_slot.shrink_to_fit();
+        self.name_extra_slots.shrink_to_fit();
+        for slots in self.name_extra_slots.values_mut() {
+            slots.shrink_to_fit();
+        }
+    }
+
+    pub fn structural_live_bytes(&self) -> usize {
+        let extra_link_bytes: usize = self
+            .extra_links
+            .values()
+            .map(|links| links.len() * std::mem::size_of::<Link>())
+            .sum();
+        let extra_name_slot_bytes: usize = self
+            .name_extra_slots
+            .values()
+            .map(|slots| slots.capacity() * std::mem::size_of::<u32>())
+            .sum();
+        self.nodes.len() * std::mem::size_of::<Node>()
+            + self.names.heap_bytes()
+            + extra_link_bytes
+            + self.extra_links.len()
+                * (std::mem::size_of::<u32>() + std::mem::size_of::<Box<[Link]>>())
+            + self.reparse_tags.len() * (std::mem::size_of::<u32>() * 2)
+            + self.usn_overrides.len() * (std::mem::size_of::<u32>() + std::mem::size_of::<i64>())
+            + self.name_first_slot.capacity() * std::mem::size_of::<u32>()
+            + self.name_extra_slots.len()
+                * (std::mem::size_of::<u32>() + std::mem::size_of::<Vec<u32>>())
+            + extra_name_slot_bytes
+    }
+
+    pub fn node_count(&self) -> usize {
+        self.nodes
+            .iter()
+            .filter(|n| n.flags.contains(NodeFlags::IN_USE))
+            .count()
+    }
+
+    pub fn iter_nodes(&self) -> impl Iterator<Item = (usize, &Node)> {
+        self.nodes.iter().enumerate()
+    }
+
+    pub fn slot_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn extra_links_of(&self, slot: usize) -> Option<&[Link]> {
+        self.extra_links.get(&(slot as u32)).map(|b| &b[..])
+    }
+
+    pub fn nodes_slice(&self) -> &[Node] {
+        &self.nodes
+    }
+
+    pub fn frn_of_slot(&self, slot: usize) -> u64 {
+        match self.nodes.get(slot) {
+            Some(n) => (slot as u64) | ((n.sequence as u64) << 48),
+            None => slot as u64,
+        }
+    }
+
+    pub fn node_at(&self, slot: usize) -> Option<&Node> {
+        self.nodes.get(slot)
+    }
+
+    pub fn valid(&self, frn: u64) -> bool {
+        let slot = frn_slot(frn);
+        slot < self.nodes.len()
+            && self.nodes[slot].sequence == frn_seq(frn)
+            && self.nodes[slot].flags.contains(NodeFlags::IN_USE)
+    }
+
+    pub fn upsert_record(&mut self, frn: u64, data: &RecordData) {
+        let slot = frn_slot(frn);
+        self.ensure_slot(slot);
+        let old_links = self.links_of(slot);
+        for link in old_links {
+            self.unindex_link_name(slot, link.name);
+        }
+        let seq = frn_seq(frn);
+        let mut links: Vec<Link> = Vec::new();
+        let mut win32_parents = std::collections::HashSet::new();
+        for (parent, _name, ns) in &data.names {
+            if *ns == 1 || *ns == 3 || *ns == 0 {
+                win32_parents.insert(frn_slot(*parent));
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for (parent, name, ns) in &data.names {
+            let pslot = frn_slot(*parent);
+            let is_win32class = *ns == 1 || *ns == 3 || *ns == 0;
+            if !is_win32class && win32_parents.contains(&pslot) {
+                continue;
+            }
+            let nid = self.names.intern(name);
+            if seen.insert((pslot as u32, nid)) {
+                links.push(Link {
+                    parent: pslot as u32,
+                    name: nid,
+                });
+            }
+        }
+        self.usn_overrides.remove(&(slot as u32));
+        if data.reparse_tag != 0 {
+            self.reparse_tags.insert(slot as u32, data.reparse_tag);
+        } else {
+            self.reparse_tags.remove(&(slot as u32));
+        }
+        let node = &mut self.nodes[slot];
+        node.sequence = seq;
+        node.flags = NodeFlags::IN_USE;
+        node.flags.set(NodeFlags::IS_DIR, data.is_dir);
+        node.flags.set(NodeFlags::REPARSE, data.reparse_tag != 0);
+        node.attrs = data.attrs;
+        node.size = data.size;
+        node.created = data.created;
+        node.modified = data.modified;
+        match links.first() {
+            None => {
+                node.parent = NO_LINK;
+                node.name = 0;
+                self.extra_links.remove(&(slot as u32));
+            }
+            Some(first) => {
+                node.parent = first.parent;
+                node.name = first.name;
+                if links.len() > 1 {
+                    self.extra_links
+                        .insert(slot as u32, links[1..].to_vec().into_boxed_slice());
+                } else {
+                    self.extra_links.remove(&(slot as u32));
+                }
+            }
+        }
+        for link in &links {
+            self.index_link_name(slot, link.name);
+        }
+    }
+
+    pub fn links_of(&self, slot: usize) -> Vec<Link> {
+        let Some(node) = self.nodes.get(slot) else {
+            return vec![];
+        };
+        if node.parent == NO_LINK {
+            return vec![];
+        }
+        let mut out = vec![Link {
+            parent: node.parent,
+            name: node.name,
+        }];
+        if let Some(extra) = self.extra_links.get(&(slot as u32)) {
+            out.extend_from_slice(extra);
+        }
+        out
+    }
+
+    fn clear_slot(&mut self, slot: usize) {
+        let old_links = self.links_of(slot);
+        for link in old_links {
+            self.unindex_link_name(slot, link.name);
+        }
+        self.nodes[slot] = Node::default();
+        self.extra_links.remove(&(slot as u32));
+        self.reparse_tags.remove(&(slot as u32));
+    }
+
+    fn add_link(&mut self, slot: usize, link: Link) {
+        let node = &mut self.nodes[slot];
+        if node.parent == NO_LINK {
+            node.parent = link.parent;
+            node.name = link.name;
+            self.index_link_name(slot, link.name);
+            return;
+        }
+        if node.parent == link.parent && node.name == link.name {
+            return;
+        }
+        if let Some(extra) = self.extra_links.get_mut(&(slot as u32)) {
+            if extra.contains(&link) {
+                return;
+            }
+            let mut v = extra.to_vec();
+            v.push(link);
+            self.extra_links.insert(slot as u32, v.into_boxed_slice());
+        } else {
+            self.extra_links
+                .insert(slot as u32, vec![link].into_boxed_slice());
+        }
+        self.index_link_name(slot, link.name);
+    }
+
+    fn remove_link(&mut self, slot: usize, parent: u32, name: u32) {
+        if self.nodes[slot].parent == NO_LINK {
+            return;
+        }
+        let inline_matches = self.nodes[slot].parent == parent && self.nodes[slot].name == name;
+        let extra_matches = self
+            .extra_links
+            .get(&(slot as u32))
+            .is_some_and(|extra| extra.iter().any(|l| l.parent == parent && l.name == name));
+        if !inline_matches && !extra_matches {
+            return;
+        }
+        if inline_matches {
+            let mut promoted = None;
+            if let Some(extra) = self.extra_links.get_mut(&(slot as u32)) {
+                if !extra.is_empty() {
+                    let mut v = extra.to_vec();
+                    promoted = Some(v.remove(0));
+                    if v.is_empty() {
+                        self.extra_links.remove(&(slot as u32));
+                    } else {
+                        self.extra_links.insert(slot as u32, v.into_boxed_slice());
+                    }
+                }
+            }
+            let node = &mut self.nodes[slot];
+            match promoted {
+                Some(l) => {
+                    node.parent = l.parent;
+                    node.name = l.name;
+                }
+                None => {
+                    node.parent = NO_LINK;
+                    node.name = 0;
+                }
+            }
+        } else if let Some(extra) = self.extra_links.get_mut(&(slot as u32)) {
+            let mut v = extra.to_vec();
+            v.retain(|l| !(l.parent == parent && l.name == name));
+            if v.is_empty() {
+                self.extra_links.remove(&(slot as u32));
+            } else {
+                self.extra_links.insert(slot as u32, v.into_boxed_slice());
+            }
+        }
+        if !self.links_of(slot).iter().any(|link| link.name == name) {
+            self.unindex_link_name(slot, name);
+        }
+    }
+
+    pub fn apply_event(&mut self, ev: &IndexEvent) -> bool {
+        let slot = frn_slot(ev.frn);
+        let seq = frn_seq(ev.frn);
+        self.ensure_slot(slot);
+        if ev.usn <= self.last_usn_of(slot) {
+            return false;
+        }
+        let occupied = self.nodes[slot].flags.contains(NodeFlags::IN_USE);
+        let seq_match = self.nodes[slot].sequence == seq;
+
+        match ev.kind {
+            EventKind::Create | EventKind::RenameNew | EventKind::HardlinkChange => {
+                if occupied && !seq_match {
+                    self.clear_slot(slot);
+                }
+                self.nodes[slot].sequence = seq;
+                self.nodes[slot].flags.set(NodeFlags::IN_USE, true);
+                self.set_last_usn(slot, ev.usn);
+                let nid = self.names.intern(&ev.name);
+                let parent = frn_slot(ev.parent_frn) as u32;
+                self.add_link(slot, Link { parent, name: nid });
+            }
+            EventKind::RenameOld => {
+                if !occupied || !seq_match {
+                    return false;
+                }
+                let nid = self.names.intern(&ev.name);
+                let parent = frn_slot(ev.parent_frn) as u32;
+                self.set_last_usn(slot, ev.usn);
+                self.remove_link(slot, parent, nid);
+            }
+            EventKind::Delete => {
+                if !occupied || !seq_match {
+                    return false;
+                }
+                let seq_keep = self.nodes[slot].sequence;
+                self.clear_slot(slot);
+                self.nodes[slot].sequence = seq_keep;
+                self.set_last_usn(slot, ev.usn);
+            }
+            EventKind::Modify => {
+                if !occupied || !seq_match {
+                    return false;
+                }
+                self.nodes[slot].flags.set(NodeFlags::META_STALE, true);
+                self.set_last_usn(slot, ev.usn);
+            }
+        }
+        true
+    }
+
+    pub fn path_of(&self, slot: usize, link_idx: usize) -> Option<String> {
+        let links = self.links_of(slot);
+        let link = *links.get(link_idx).or(links.first())?;
+        let mut components: Vec<u32> = vec![link.name];
+        let mut cur = link.parent as usize;
+        let mut depth = 0usize;
+        loop {
+            depth += 1;
+            if depth > 1024 {
+                return None;
+            }
+            if cur >= self.nodes.len() {
+                return None;
+            }
+            let node = &self.nodes[cur];
+            if !node.flags.contains(NodeFlags::IN_USE) {
+                return None;
+            }
+            let l = self.links_of(cur);
+            match l.first() {
+                None => break,
+                Some(parent_link) => {
+                    if parent_link.parent as usize == cur {
+                        break;
+                    }
+                    components.push(l[0].name);
+                    cur = parent_link.parent as usize;
+                }
+            }
+        }
+        let mut out = String::new();
+        for name in components.iter().rev() {
+            out.push('\\');
+            out.push_str(&self.names.get_string(*name));
+        }
+        if out.is_empty() {
+            out.push('\\');
+        }
+        Some(out)
+    }
+}

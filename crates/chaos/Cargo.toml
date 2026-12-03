@@ -1,0 +1,11 @@
+[package]
+name = "anything-chaos"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+windows-sys.workspace = true

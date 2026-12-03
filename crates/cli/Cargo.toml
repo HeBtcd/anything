@@ -1,0 +1,16 @@
+[package]
+name = "anything"
+version = "0.1.0"
+edition.workspace = true
+
+[[bin]]
+name = "anything"
+path = "src/main.rs"
+
+[dependencies]
+anything-core = { path = "../core" }
+anything-ntfs-io = { path = "../ntfs-io" }
+anything-ntfs-parse = { path = "../ntfs-parse" }
+serde_json.workspace = true
+clap.workspace = true
+anyhow.workspace = true
