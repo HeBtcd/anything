@@ -21,35 +21,114 @@ fn state_file(vol: &str) -> Option<std::path::PathBuf> {
     Some(base.join("anything").join(format!("daemon-{}.json", key)))
 }
 
-fn call_daemon(vol: &str, mut req: Value) -> Result<Value, String> {
-    let path = state_file(vol).ok_or_else(|| "daemon state path unavailable".to_string())?;
-    let text =
-        std::fs::read_to_string(path).map_err(|e| format!("daemon state unreadable: {e}"))?;
-    let state: Value =
-        serde_json::from_str(&text).map_err(|e| format!("daemon state invalid: {e}"))?;
+fn pid_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::OpenProcess;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        CloseHandle(h);
+        true
+    }
+}
+
+fn anything_exe() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    Some(exe.parent()?.join("anything.exe"))
+}
+
+fn try_bootstrap(vol: &str) -> &'static str {
+    let task = format!("anything-daemon-{}", volume_key(vol));
+    let via_task = std::process::Command::new("schtasks.exe")
+        .args(["/run", "/tn", &task])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if via_task {
+        return "task";
+    }
+    if let Some(exe) = anything_exe() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let spawned = std::process::Command::new(exe)
+            .args(["daemon", "--vol", vol])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+        if spawned.is_ok() {
+            return "spawn";
+        }
+    }
+    "none"
+}
+
+fn daemon_error(vol: &str, phase: &str) -> String {
+    let state = state_file(vol).and_then(|p| std::fs::read_to_string(p).ok());
+    let pid = state
+        .as_deref()
+        .and_then(|t| serde_json::from_str::<Value>(t).ok())
+        .and_then(|v| v.get("pid").and_then(|p| p.as_u64()))
+        .map(|p| p as u32);
+    let alive = pid.map(pid_alive).unwrap_or(false);
+    let (status, bootstrapped) = if alive {
+        ("daemon_starting", false)
+    } else {
+        let via = try_bootstrap(vol);
+        if via == "none" {
+            ("daemon_unavailable", false)
+        } else {
+            ("daemon_bootstrapped", true)
+        }
+    };
+    json!({
+        "error": status,
+        "volume": vol,
+        "phase": phase,
+        "bootstrapped": bootstrapped,
+    })
+    .to_string()
+}
+
+fn call_daemon(vol: &str, req: Value) -> Result<Value, String> {
+    match connect_daemon(vol, req.clone()) {
+        Ok(v) => Ok(v),
+        Err(phase) => Err(daemon_error(vol, &phase)),
+    }
+}
+
+fn connect_daemon(vol: &str, mut req: Value) -> Result<Value, String> {
+    let path = state_file(vol).ok_or_else(|| "state_path".to_string())?;
+    let text = std::fs::read_to_string(path).map_err(|_| "state_read".to_string())?;
+    let state: Value = serde_json::from_str(&text).map_err(|_| "state_parse".to_string())?;
     let port = state
         .get("port")
         .and_then(|p| p.as_u64())
-        .ok_or_else(|| "daemon state missing port".to_string())? as u16;
+        .ok_or_else(|| "state_incomplete".to_string())? as u16;
     let token = state
         .get("token")
         .and_then(|t| t.as_str())
-        .ok_or_else(|| "daemon state missing token".to_string())?;
+        .ok_or_else(|| "state_incomplete".to_string())?;
     req.as_object_mut()
         .ok_or_else(|| "internal request was not an object".to_string())?
         .insert("token".to_string(), json!(token));
-    let mut stream = TcpStream::connect(("127.0.0.1", port))
-        .map_err(|e| format!("daemon connect failed: {e}"))?;
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).map_err(|_| "connect".to_string())?;
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(30)))
-        .map_err(|e| format!("daemon timeout setup failed: {e}"))?;
-    writeln!(stream, "{}", req).map_err(|e| format!("daemon write failed: {e}"))?;
+        .map_err(|_| "connect".to_string())?;
+    writeln!(stream, "{}", req).map_err(|_| "write".to_string())?;
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader
         .read_line(&mut line)
-        .map_err(|e| format!("daemon read failed: {e}"))?;
-    serde_json::from_str(&line).map_err(|e| format!("daemon response invalid: {e}"))
+        .map_err(|_| "read".to_string())?;
+    serde_json::from_str(&line).map_err(|_| "response_parse".to_string())
 }
 
 fn tools_list() -> Value {

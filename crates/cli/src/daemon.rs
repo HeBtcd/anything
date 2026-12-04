@@ -82,17 +82,36 @@ fn drain_journal(
     Ok(max_usn)
 }
 
+fn free_owned_console() {
+    use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+    unsafe {
+        let mut procs = [0u32; 2];
+        let count = GetConsoleProcessList(procs.as_mut_ptr(), 2);
+        if count == 1 {
+            FreeConsole();
+        }
+    }
+}
+
+fn write_scanning_state(volspec: &str) {
+    if let Ok(sf) = state_file(volspec) {
+        let state = serde_json::json!({
+            "pid": std::process::id(),
+            "phase": "scanning",
+            "version": 1,
+            "volume": volspec,
+        });
+        let _ = std::fs::write(&sf, serde_json::to_string_pretty(&state).unwrap_or_default());
+    }
+}
+
 pub fn run(volspec: &str) -> Result<()> {
-    eprintln!("[daemon] opening volume {}...", volspec);
+    free_owned_console();
+    write_scanning_state(volspec);
     let vol = anything_ntfs_io::Volume::open(volspec)?;
     let guid = anything_ntfs_io::volume_guid(volspec)?;
-    eprintln!("[daemon] cold scanning (one-time cost)...");
     let scan = anything_core::scan::scan_volume(&vol, *guid.as_bytes())?;
     let scan_usn = scan.outcome.watermark.usn;
-    eprintln!(
-        "[daemon] scan done: {} records, replaying journal from {:#x}...",
-        scan.outcome.in_use, scan_usn
-    );
 
     let test: Vec<u16> = (b'a'..=b'z').map(|c| c as u16).collect();
     let folded = scan.upcase.upcase_units(&test);
@@ -110,8 +129,7 @@ pub fn run(volspec: &str) -> Result<()> {
         ascii_fastpath,
     });
 
-    let cur = drain_journal(&vol, &shared, scan_usn)?;
-    eprintln!("[daemon] caught up to usn {:#x}", cur);
+    drain_journal(&vol, &shared, scan_usn)?;
     *shared.health.write().unwrap() = "ready";
 
     {
@@ -141,11 +159,6 @@ pub fn run(volspec: &str) -> Result<()> {
     });
     let sf = state_file(volspec)?;
     std::fs::write(&sf, serde_json::to_string_pretty(&state)?)?;
-    eprintln!(
-        "[daemon] ready on 127.0.0.1:{} state={}",
-        port,
-        sf.display()
-    );
 
     for conn in listener.incoming() {
         let Ok(stream) = conn else { continue };

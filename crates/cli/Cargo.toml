@@ -14,3 +14,4 @@ anything-ntfs-parse = { path = "../ntfs-parse" }
 serde_json.workspace = true
 clap.workspace = true
 anyhow.workspace = true
+windows-sys.workspace = true

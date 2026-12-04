@@ -9,7 +9,7 @@ Source, Rust packages, binaries, scripts, documentation, and the hosted reposito
 - `anything-ntfs-parse`: total byte-level NTFS boot, file-record, attribute, data-run, USN, time, and upcase parsers with deterministic adversarial integration coverage.
 - `anything-ntfs-io`: read-only Windows raw-volume and USN FSCTL wrappers. Elevated live-volume probes remain explicitly ignored in ordinary test runs.
 - `anything-core`: sequence-aware FRN index, hardlink DAG, compressed UTF-16 interner, sparse reparse/high-water/extra-link side tables, cold MFT scan, USN replay, semantic event merge, token-budget folding, and deterministic snapshot export.
-- `anything`: scan/find/daemon/checkpoint/since/await CLI plus `bench-index`, a deterministic synthetic-index harness used by black-box tests and `scripts/benchmark.py`.
+- `anything`: scan/find/daemon/install/checkpoint/since/await CLI plus `bench-index`, a deterministic synthetic-index harness used by black-box tests and `scripts/benchmark.py`.
 - `anything-mcp`: stdio JSON-RPC server exposing `find`, `checkpoint`, and `since` through the daemon wire protocol.
 - `anything-lab`, `anything-chaos`, `anything-oracle-*`: deterministic pathology seeding, churn, independent enumeration, and snapshot diff tooling.
 

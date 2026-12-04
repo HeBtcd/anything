@@ -5,6 +5,7 @@ use anything_core::query::Query;
 use clap::{Parser, Subcommand};
 
 mod daemon;
+mod install;
 
 #[derive(Parser)]
 #[command(name = "anything", about = "Windows NTFS MFT/USN search for agents")]
@@ -37,6 +38,12 @@ enum Cmd {
     Daemon {
         #[arg(long, default_value = "C")]
         vol: String,
+    },
+    Install {
+        #[arg(long, hide = true)]
+        elevated_child: bool,
+        #[arg(long, hide = true)]
+        result: Option<String>,
     },
     Checkpoint {
         #[arg(long, default_value = "C")]
@@ -243,6 +250,20 @@ fn main() -> Result<()> {
         }
         Cmd::Daemon { vol } => {
             daemon::run(&vol)?;
+        }
+        Cmd::Install {
+            elevated_child,
+            result,
+        } => {
+            let report = if elevated_child || install::is_elevated() {
+                install::run_elevated()?
+            } else {
+                install::self_elevate_and_relay()?
+            };
+            if let Some(path) = result {
+                install::write_result(&path, &report)?;
+            }
+            println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Cmd::Checkpoint { vol } => {
             match daemon::call_daemon(&vol, serde_json::json!({"op": "checkpoint"})) {

@@ -68,6 +68,7 @@ dependencies = [
  "anything-ntfs-parse",
  "clap",
  "serde_json",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -107,6 +108,7 @@ dependencies = [
  "anyhow",
  "serde",
  "serde_json",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
