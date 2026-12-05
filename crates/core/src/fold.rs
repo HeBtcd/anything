@@ -1,9 +1,16 @@
 use serde::Serialize;
 
 #[derive(Clone, Debug, Serialize)]
+#[serde(untagged)]
+pub enum FoldLine {
+    Path(String),
+    Group { dir: String, count: usize },
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct FoldedOutput {
     pub total_matches: usize,
-    pub lines: Vec<String>,
+    pub lines: Vec<FoldLine>,
     pub body_bytes: usize,
     pub header_only: bool,
 }
@@ -22,25 +29,20 @@ pub fn fold(paths: &[String], budget: usize) -> FoldedOutput {
     if total_cost <= budget {
         return FoldedOutput {
             total_matches: total,
-            lines: paths.to_vec(),
+            lines: paths.iter().cloned().map(FoldLine::Path).collect(),
             body_bytes: total_cost,
             header_only: false,
         };
     }
 
-    #[derive(Clone)]
-    enum Entry {
-        Path(String),
-        Group { dir: String, count: usize },
-    }
-    let mut entries: Vec<Entry> = paths.iter().cloned().map(Entry::Path).collect();
+    let mut entries: Vec<FoldLine> = paths.iter().cloned().map(FoldLine::Path).collect();
 
-    fn render_cost(entries: &[Entry]) -> usize {
+    fn render_cost(entries: &[FoldLine]) -> usize {
         entries
             .iter()
             .map(|e| match e {
-                Entry::Path(p) => line_cost(p),
-                Entry::Group { dir, count } => folded_line(dir, *count).len() + 1,
+                FoldLine::Path(p) => line_cost(p),
+                FoldLine::Group { dir, count } => folded_line(dir, *count).len() + 1,
             })
             .sum()
     }
@@ -53,7 +55,7 @@ pub fn fold(paths: &[String], budget: usize) -> FoldedOutput {
         let mut counts: std::collections::BTreeMap<String, (usize, usize)> =
             std::collections::BTreeMap::new();
         for e in &entries {
-            if let Entry::Path(p) = e {
+            if let FoldLine::Path(p) = e {
                 let comps: Vec<&str> = p.split('\\').collect();
                 for end in (2..comps.len()).rev() {
                     let dir = comps[..end].join("\\");
@@ -83,15 +85,15 @@ pub fn fold(paths: &[String], budget: usize) -> FoldedOutput {
             break;
         };
         let prefix = format!("{}\\", dir.trim_end_matches('\\'));
-        let mut out: Vec<Entry> = Vec::with_capacity(entries.len());
+        let mut out: Vec<FoldLine> = Vec::with_capacity(entries.len());
         let mut collapsed = 0usize;
         let mut inserted = false;
         for e in std::mem::take(&mut entries) {
             match &e {
-                Entry::Path(p) if p.starts_with(&prefix) => {
+                FoldLine::Path(p) if p.starts_with(&prefix) => {
                     collapsed += 1;
                     if !inserted {
-                        out.push(Entry::Group {
+                        out.push(FoldLine::Group {
                             dir: dir.clone(),
                             count: 0,
                         });
@@ -105,7 +107,7 @@ pub fn fold(paths: &[String], budget: usize) -> FoldedOutput {
             break;
         }
         for e in out.iter_mut() {
-            if let Entry::Group { dir: d, count } = e {
+            if let FoldLine::Group { dir: d, count } = e {
                 if *d == dir {
                     *count = collapsed;
                 }
@@ -123,35 +125,11 @@ pub fn fold(paths: &[String], budget: usize) -> FoldedOutput {
             header_only: true,
         };
     }
-    let lines: Vec<String> = entries
-        .iter()
-        .map(|e| match e {
-            Entry::Path(p) => p.clone(),
-            Entry::Group { dir, count } => folded_line(dir, *count),
-        })
-        .collect();
     FoldedOutput {
         total_matches: total,
-        lines,
+        lines: entries,
         body_bytes: cost,
         header_only: false,
     }
 }
 
-pub fn conserved_count(out: &FoldedOutput) -> usize {
-    let mut n = 0usize;
-    for line in &out.lines {
-        if let Some(start) = line.rfind('[') {
-            if line.ends_with("matches, folded]") {
-                let num: usize = line[start + 1..line.len() - " matches, folded]".len()]
-                    .trim()
-                    .parse()
-                    .expect("folded count parses");
-                n += num;
-                continue;
-            }
-        }
-        n += 1;
-    }
-    n
-}

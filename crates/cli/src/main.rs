@@ -53,8 +53,6 @@ enum Cmd {
         usn: i64,
         #[arg(long, default_value = "C")]
         vol: String,
-        #[arg(long)]
-        raw: bool,
     },
     Await {
         pattern: String,
@@ -277,8 +275,7 @@ fn main() -> Result<()> {
                 None => err_exit(serde_json::json!({"error": "daemon_not_running", "volume": vol})),
             }
         }
-        Cmd::Since { usn, vol, raw } => {
-            let _ = raw;
+        Cmd::Since { usn, vol } => {
             match daemon::call_daemon(
                 &vol,
                 serde_json::json!({"op": "since", "usn": usn, "vol": vol}),
@@ -367,9 +364,6 @@ fn main() -> Result<()> {
                         return Ok(());
                     }
                 }
-                if json {
-                } else {
-                }
             }
             let v = anything_ntfs_io::Volume::open(&vol)?;
             let guid = anything_ntfs_io::volume_guid(&vol)?;
@@ -423,7 +417,12 @@ fn main() -> Result<()> {
                     scan.outcome.watermark
                 );
                 for line in &folded.lines {
-                    println!("{}", line);
+                    match line {
+                        anything_core::fold::FoldLine::Path(p) => println!("{}", p),
+                        anything_core::fold::FoldLine::Group { dir, count } => {
+                            println!("{}\\ [{} matches, folded]", dir.trim_end_matches('\\'), count)
+                        }
+                    }
                 }
             }
         }

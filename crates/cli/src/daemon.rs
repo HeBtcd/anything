@@ -60,8 +60,7 @@ fn drain_journal(
     let batches = match anything_ntfs_io::UsnJournal::read_batches_with_options(vol, opts) {
         Ok(b) => b,
         Err(e) => {
-            let msg = format!("{}", e);
-            if msg.contains("1181") || msg.to_lowercase().contains("journal") {
+            if is_journal_wrap(&e) {
                 *shared.health.write().unwrap() = "journal_wrapped";
             }
             return Err(e.into());
@@ -69,7 +68,15 @@ fn drain_journal(
     };
     let mut ix = shared.index.write().unwrap();
     for batch in batches {
-        let batch = batch?;
+        let batch = match batch {
+            Ok(b) => b,
+            Err(e) => {
+                if is_journal_wrap(&e) {
+                    *shared.health.write().unwrap() = "journal_wrapped";
+                }
+                return Err(e.into());
+            }
+        };
         for rec in batch.records() {
             let (_a, _s, m) = anything_core::tail::apply_batch(&mut ix, rec);
             if m > max_usn {
@@ -86,9 +93,6 @@ fn write_scanning_state(volspec: &str) {
     if let Ok(sf) = state_file(volspec) {
         let state = serde_json::json!({
             "pid": std::process::id(),
-            "phase": "scanning",
-            "version": 1,
-            "volume": volspec,
         });
         let _ = std::fs::write(&sf, serde_json::to_string_pretty(&state).unwrap_or_default());
     }
@@ -143,7 +147,6 @@ pub fn run(volspec: &str) -> Result<()> {
         "token": token,
         "volume": volspec,
         "pid": std::process::id(),
-        "version": 1,
     });
     let sf = state_file(volspec)?;
     std::fs::write(&sf, serde_json::to_string_pretty(&state)?)?;
@@ -248,8 +251,7 @@ fn handle_since(req: &serde_json::Value, shared: &Arc<Shared>) -> String {
     let batches = match anything_ntfs_io::UsnJournal::read_batches_with_options(&vol, opts) {
         Ok(b) => b,
         Err(e) => {
-            let msg = format!("{}", e);
-            if msg.contains("1181") || msg.to_lowercase().contains("deleted") {
+            if is_journal_wrap(&e) {
                 return err_json_with("journal_wrapped", serde_json::json!({"recovery": "checkpoint"}));
             }
             return err_json_with("journal_read", os_error_fields(&e));
@@ -260,7 +262,15 @@ fn handle_since(req: &serde_json::Value, shared: &Arc<Shared>) -> String {
     let mut max_usn = from_usn;
     let cap = 200_000usize;
     'outer: for batch in batches {
-        let Ok(batch) = batch else { break };
+        let batch = match batch {
+            Ok(b) => b,
+            Err(e) => {
+                if is_journal_wrap(&e) {
+                    return err_json_with("journal_wrapped", serde_json::json!({"recovery": "checkpoint"}));
+                }
+                return err_json_with("journal_read", os_error_fields(&e));
+            }
+        };
         for rec in batch.records() {
             for parsed in anything_ntfs_parse::usn::iterate_records(rec).flatten() {
                 if raw.len() >= cap {
@@ -328,13 +338,24 @@ fn handle_since(req: &serde_json::Value, shared: &Arc<Shared>) -> String {
             v
         })
         .collect();
+    let merged_truncated = merged.len() > events.len();
+    let raw_truncated = raw.len() >= cap;
+    let truncated = merged_truncated || raw_truncated;
+    let watermark_usn = if merged_truncated {
+        merged[events.len()].first_usn
+    } else if raw_truncated {
+        from_usn
+    } else {
+        max_usn
+    };
     serde_json::json!({
         "ok": true,
         "raw_events": raw.len(),
         "semantic_events": merged.len(),
         "returned": events.len(),
+        "truncated": truncated,
         "events": events,
-        "watermark": { "journal_id": jid, "usn": max_usn },
+        "watermark": { "journal_id": jid, "usn": watermark_usn },
         "health": *shared.health.read().unwrap(),
     })
     .to_string()
@@ -352,6 +373,12 @@ fn err_json_with(code: &str, extra: serde_json::Value) -> String {
         }
     }
     serde_json::json!({"ok": false, "error": err}).to_string()
+}
+
+const ERROR_JOURNAL_ENTRY_DELETED: u32 = 1181;
+
+fn is_journal_wrap(e: &anything_ntfs_io::Error) -> bool {
+    matches!(e, anything_ntfs_io::Error::Os(os) if os.code == ERROR_JOURNAL_ENTRY_DELETED)
 }
 
 fn os_error_fields(e: &anything_ntfs_io::Error) -> serde_json::Value {

@@ -9,8 +9,6 @@ struct Args {
     b: PathBuf,
     #[arg(long)]
     exclude_timestamps: bool,
-    #[arg(long)]
-    quiet_summary: bool,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -24,8 +22,5 @@ fn main() -> anyhow::Result<()> {
     )
     .with_context(|| format!("diff {} and {}", args.a.display(), args.b.display()))?;
     println!("{}", serde_json::to_string(&report)?);
-    if !args.quiet_summary {
-        eprintln!("{}", report.human_summary());
-    }
     Ok(())
 }

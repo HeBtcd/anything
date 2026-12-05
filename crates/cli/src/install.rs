@@ -91,7 +91,7 @@ pub fn run_elevated() -> Result<Value> {
     let mut vols = Vec::new();
     for vol in ntfs_fixed_volumes() {
         let tn = task_name(&vol);
-        let tr = format!("\"{}\" daemon --vol {}", launcher, vol);
+        let tr = format!("\"{}\" --vol {}", launcher, vol);
         let registered = schtasks(&[
             "/create".into(),
             "/tn".into(),

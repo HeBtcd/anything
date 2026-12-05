@@ -110,7 +110,6 @@ pub struct DiffMismatch {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DiffReport {
-    pub health: String,
     pub records_in_a: usize,
     pub records_in_b: usize,
     pub compared: usize,
@@ -119,32 +118,7 @@ pub struct DiffReport {
     pub mismatches: Vec<DiffMismatch>,
 }
 
-impl DiffReport {
-    pub fn human_summary(&self) -> String {
-        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-        for mismatch in &self.mismatches {
-            let key = serde_json::to_string(&mismatch.kind)
-                .unwrap_or_else(|_| "\"unknown\"".to_string())
-                .trim_matches('"')
-                .to_string();
-            *counts.entry(key).or_default() += 1;
-        }
-        let mut out = format!(
-            "diff health={} compared={} records_a={} records_b={} mismatches={}",
-            self.health, self.compared, self.records_in_a, self.records_in_b, self.mismatch_count
-        );
-        for (kind, count) in counts {
-            out.push_str(&format!(" {}={}", kind, count));
-        }
-        out
-    }
-}
 
-impl fmt::Display for DiffReport {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.human_summary())
-    }
-}
 
 pub fn enable_backup_privileges() {
     if let Err(err) = enable_backup_privileges_inner() {
@@ -628,7 +602,6 @@ pub fn diff_with_options<A: Read, B: Read>(
 
     let mismatch_count = mismatches.len();
     Ok(DiffReport {
-        health: "ready".into(),
         records_in_a: a_map.len(),
         records_in_b: b_map.len(),
         compared,

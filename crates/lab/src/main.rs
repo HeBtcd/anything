@@ -169,7 +169,7 @@ fn emit_event(
         "op": op,
         "path": path.map(|p| p.display().to_string()),
         "status": status,
-        "detail": detail,
+        "detail": detail
     }));
 }
 
@@ -383,8 +383,7 @@ fn finish_seed(base: &Path, cfg: SeedConfig, scenario: Scenario) -> Result<()> {
         Some(base),
         "ok",
         json!({
-            "expected_final_objects_including_seed_root": count,
-            "note": "count does not follow junctions, symlinks, or mount points"
+            "expected_final_objects_including_seed_root": count
         }),
     );
     Ok(())
@@ -472,8 +471,7 @@ fn scenario_case(base: &Path, cfg: SeedConfig) -> Result<()> {
             "failed",
             json!({
                 "stdout": String::from_utf8_lossy(&output.stdout),
-                "stderr": String::from_utf8_lossy(&output.stderr),
-                "note": "case-only pair creation will still be attempted"
+                "stderr": String::from_utf8_lossy(&output.stderr)
             }),
         ),
         Err(err) => emit_event(
@@ -497,7 +495,7 @@ fn scenario_case(base: &Path, cfg: SeedConfig) -> Result<()> {
             "create",
             Some(&lower),
             "failed",
-            json!({ "kind": "file", "error": err.to_string(), "note": "directory case sensitivity is unavailable or disabled" }),
+            json!({ "kind": "file", "error": err.to_string() }),
         ),
     }
 
@@ -544,8 +542,7 @@ fn scenario_shortnames(base: &Path, cfg: SeedConfig) -> Result<()> {
                     Some(&path),
                     "ok",
                     json!({
-                        "short_name": short_name,
-                        "note": "NTFS short-name generation cannot be forced by user mode; collisions are only probed"
+                        "short_name": short_name
                     }),
                 );
             }
@@ -555,7 +552,7 @@ fn scenario_shortnames(base: &Path, cfg: SeedConfig) -> Result<()> {
                 "short-name-observation",
                 Some(&path),
                 "unavailable",
-                json!({ "note": "GetShortPathNameW returned no error detail" }),
+                json!({}),
             ),
             Err(err) => emit_event(
                 cfg.seed,
@@ -722,7 +719,7 @@ fn scenario_reparse(base: &Path, cfg: SeedConfig) -> Result<()> {
             "create",
             Some(&dir.join("symlink_a")),
             "failed",
-            json!({ "kind":"symlink", "error": err.to_string(), "note":"symlink creation requires privilege or developer mode" }),
+            json!({ "kind":"symlink", "error": err.to_string() }),
         ),
     }
 
@@ -760,7 +757,7 @@ fn scenario_reparse(base: &Path, cfg: SeedConfig) -> Result<()> {
                         "mountpoint-target",
                         Some(&mountpoint),
                         "ok",
-                        json!({ "volume": volume, "note":"same volume mounted recursively without an extra volume" }),
+                        json!({ "volume": volume }),
                     );
                 } else {
                     let _ = fs::remove_dir(wp(&mountpoint));
@@ -772,8 +769,7 @@ fn scenario_reparse(base: &Path, cfg: SeedConfig) -> Result<()> {
                         "failed",
                         json!({
                             "kind":"mountpoint",
-                            "error": format!("mountvol failed: {}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)),
-                            "note":"mountpoint farm is best-effort without an extra test volume"
+                            "error": format!("mountvol failed: {}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr))
                         }),
                     );
                 }
@@ -785,7 +781,7 @@ fn scenario_reparse(base: &Path, cfg: SeedConfig) -> Result<()> {
             "create",
             Some(&dir),
             "failed",
-            json!({ "kind":"mountpoint-farm", "error": err.to_string(), "note":"mountpoint farm is best-effort without an extra test volume" }),
+            json!({ "kind":"mountpoint-farm", "error": err.to_string() }),
         ),
     }
     Ok(())
@@ -944,8 +940,7 @@ fn scenario_frag(base: &Path, cfg: SeedConfig) -> Result<()> {
             "files": cfg.frag_files,
             "chunks_per_file": cfg.frag_chunks,
             "chunk_bytes": cfg.frag_chunk_bytes,
-            "workers": worker_count,
-            "note": "files are append-written in small interleaved pieces; physical fragmentation remains volume-dependent"
+            "workers": worker_count
         }),
     );
     Ok(())
@@ -1028,7 +1023,7 @@ fn spawn_detached_hold_open(
     }
     Ok(DetachedChild {
         process: OwnedHandle(process_info.hProcess),
-        pid: process_info.dwProcessId,
+        pid: process_info.dwProcessId
     })
 }
 
@@ -1113,7 +1108,7 @@ fn mark_pending_delete(path: &Path) -> Result<PendingDeleteProof> {
     };
     Ok(PendingDeleteProof {
         handle: owned,
-        probe_reopen_os_error: probe_error,
+        probe_reopen_os_error: probe_error
     })
 }
 
@@ -1137,8 +1132,7 @@ fn scenario_pending_delete(base: &Path, cfg: SeedConfig) -> Result<()> {
                 "transient": true,
                 "delete_pending_verified": true,
                 "probe_reopen_os_error": proof.probe_reopen_os_error,
-                "probe_reopen_unexpectedly_succeeded": proof.probe_reopen_os_error == 0,
-                "note": "the delete state is observable only while a handle remains open; use --pending-hold-secs to keep a helper alive after seed exits"
+                "probe_reopen_unexpectedly_succeeded": proof.probe_reopen_os_error == 0
             }),
         );
         drop(proof.handle);
@@ -1191,9 +1185,7 @@ fn scenario_pending_delete(base: &Path, cfg: SeedConfig) -> Result<()> {
             "delete_pending_verified": true,
             "holder_pid": child.pid,
             "hold_secs": cfg.pending_hold_secs,
-            "helper_event": ready,
-            "note": "helper process remains alive for the requested duration; the object is deleted when it exits"
-        }),
+            "helper_event": ready        }),
     );
     drop(child);
     Ok(())
@@ -1208,7 +1200,7 @@ fn run_hold_open(path: PathBuf, duration_secs: u64, ready_file: Option<PathBuf>)
                 "path": path.display().to_string(),
                 "status": "error",
                 "error": err.to_string(),
-                "duration_secs": duration_secs,
+                "duration_secs": duration_secs
             });
             let _ = fs::write(&ready_file, format!("{failure}\n"));
         }
@@ -1229,7 +1221,7 @@ fn run_hold_open_inner(path: &Path, duration_secs: u64, ready_file: Option<PathB
         "status": "ok",
         "delete_pending_verified": true,
         "probe_reopen_os_error": proof.probe_reopen_os_error,
-        "duration_secs": duration_secs,
+        "duration_secs": duration_secs
     });
     if let Some(ready_file) = ready_file {
         fs::write(&ready_file, format!("{ready}\n")).context("write hold-open readiness file")?;
@@ -1299,7 +1291,7 @@ fn emit_churn_event(
         "op": op,
         "path": path.display().to_string(),
         "status": status,
-        "error": error,
+        "error": error
     }));
 }
 
@@ -1440,7 +1432,7 @@ fn run_churn(root: PathBuf, duration_secs: u64, seed: u64, writers: usize) -> Re
         "path": root.display().to_string(),
         "status": "ok",
         "duration_secs": duration_secs,
-        "writers": writers,
+        "writers": writers
     }));
     let stop = Arc::new(AtomicBool::new(false));
     let mut handles = Vec::new();
@@ -1471,7 +1463,7 @@ fn run_churn(root: PathBuf, duration_secs: u64, seed: u64, writers: usize) -> Re
         "status": status,
         "duration_secs": duration_secs,
         "writers": writers,
-        "panicked_writers": panicked,
+        "panicked_writers": panicked
     }));
     if panicked != 0 {
         bail!("{panicked} churn writer(s) panicked");

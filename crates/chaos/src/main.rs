@@ -181,7 +181,6 @@ fn main() -> Result<()> {
                 None => Box::new(std::io::stdout()),
             };
             let (ok, fail) = run_ops(&root, &ops, &mut logw);
-            writeln!(logw, "# summary ok={} fail={}", ok, fail).unwrap();
         }
         Cmd::Replay { log, root } => {
             fs::create_dir_all(&root)?;
@@ -196,7 +195,6 @@ fn main() -> Result<()> {
             }
             let mut sink = std::io::stdout();
             let (ok, fail) = run_ops(&root, &ops, &mut sink);
-            writeln!(sink, "# replay summary ok={} fail={}", ok, fail).unwrap();
         }
     }
     Ok(())

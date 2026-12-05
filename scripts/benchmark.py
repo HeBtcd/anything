@@ -19,7 +19,7 @@ def generate_tree(root, files, fanout):
             raise RuntimeError(f"refusing to replace unmarked directory: {root}")
         shutil.rmtree(root)
     root.mkdir(parents=True)
-    marker.write_text("generated deterministic benchmark tree\n", encoding="utf-8")
+    marker.write_text("", encoding="utf-8")
     payload = b"anything deterministic benchmark\n"
     for index in range(files):
         directory = root / f"dir_{index // fanout:04}"
@@ -57,7 +57,7 @@ def walkdir_benchmark(root, needle, iterations):
                     count += 1
         samples.append((time.perf_counter_ns() - started) / 1_000_000)
     result = stats(samples, count)
-    result["measurement"] = "cold_fs_traversal"
+    result["measurement"] = "fs_traversal"
     return result
 
 def subprocess_benchmark(command, iterations, measurement):
@@ -95,7 +95,7 @@ def anything_benchmark(executable, files, fanout, needle, iterations):
     try:
         payload = json.loads(proc.stdout)
     except json.JSONDecodeError as exc:
-        return {"status": "error", "stderr": f"invalid JSON from anything bench-index: {exc}"}
+        return {"status": "error", "error": "invalid_json", "detail": str(exc)}
     payload["status"] = "ok"
     payload["process_wall_ms"] = wall_ms
     payload["measurement"] = "warm_index_query"
@@ -124,18 +124,18 @@ def main():
     parser.add_argument("--everything-settle-ms", type=int, default=2000)
     args = parser.parse_args()
     if args.files <= 0 or args.fanout <= 0 or args.iterations <= 0:
-        raise SystemExit("files, fanout, and iterations must be positive")
+        raise ValueError("files, fanout, and iterations must be positive")
     tree = Path(args.tree)
     generate_tree(tree, args.files, args.fanout)
     try:
         results = {
             "schema": 1,
             "dataset": {
-                "kind": "deterministic generated file tree",
-                "files": args.files,
+                    "files": args.files,
                 "fanout": args.fanout,
                 "needle": args.needle,
-                "name_rule": "indexes congruent to 0, 1, or 2 modulo 97 are needle_NNNNNN.txt; all others are file_NNNNNN.dat",
+                "needle_modulus": 97,
+            "needle_residue_count": 3,
             },
             "competitors": {},
         }
@@ -143,17 +143,17 @@ def main():
         if anything:
             results["competitors"]["anything"] = anything_benchmark(anything, args.files, args.fanout, args.needle, args.iterations)
         else:
-            results["competitors"]["anything"] = {"status": "skipped", "reason": "anything executable not found; build it or pass --anything"}
+            results["competitors"]["anything"] = {"status": "skipped", "reason": "executable_not_found"}
         results["competitors"]["python-os.walk"] = walkdir_benchmark(tree, args.needle, args.iterations)
         fd = shutil.which("fd")
         if fd:
             results["competitors"]["fd"] = subprocess_benchmark(
                 [fd, "--color", "never", "--hidden", "--no-ignore", args.needle, str(tree)],
                 args.iterations,
-                "cold_fs_traversal",
+                "fs_traversal",
             )
         else:
-            results["competitors"]["fd"] = {"status": "skipped", "reason": "fd executable not found on PATH"}
+            results["competitors"]["fd"] = {"status": "skipped", "reason": "executable_not_found"}
         es = shutil.which("es") or shutil.which("es.exe")
         if es:
             if args.everything_settle_ms:
@@ -164,7 +164,7 @@ def main():
                 "warm_external_index_query",
             )
         else:
-            results["competitors"]["everything"] = {"status": "skipped", "reason": "es executable not found on PATH; Everything comparison requires Everything installed and running"}
+            results["competitors"]["everything"] = {"status": "skipped", "reason": "executable_not_found"}
         output = Path(args.output)
         output.write_text(json.dumps(results, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         print(json.dumps({"ok": True, "output": str(output), "competitors": {k: v.get("status", "unknown") for k, v in results["competitors"].items()}}, sort_keys=True))

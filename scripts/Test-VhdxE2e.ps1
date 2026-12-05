@@ -104,7 +104,7 @@ try {
         Pop-Location
     }
     Invoke-Checked -File $oracleDump -Arguments @($mountAccess, $oracleSnapshot) -StdoutPath $oracleDumpLog
-    Invoke-Checked -File $oracleDiff -Arguments @($indexSnapshot, $oracleSnapshot, "--exclude-timestamps", "--quiet-summary") -StdoutPath $diffJson
+    Invoke-Checked -File $oracleDiff -Arguments @($indexSnapshot, $oracleSnapshot, "--exclude-timestamps") -StdoutPath $diffJson
 
     $diff = Get-Content -LiteralPath $diffJson -Raw | ConvertFrom-Json
     $indexByPath = @{}

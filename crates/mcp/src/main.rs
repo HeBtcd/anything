@@ -169,13 +169,25 @@ fn call_tool(id: &Value, params: &Value) -> String {
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
-    let volume = args.get("volume").and_then(|v| v.as_str()).unwrap_or("C");
+    let volume = match args.get("volume") {
+        None => "C",
+        Some(v) => match v.as_str() {
+            Some(s) => s,
+            None => return tool_result_error(id, &json!({"error": "bad_args", "tool": name, "arg": "volume", "expected": "string"}).to_string()),
+        },
+    };
     let request = match name {
         "find" => {
             let Some(pattern) = args.get("pattern").and_then(|p| p.as_str()) else {
                 return tool_result_error(id, &json!({"error": "bad_args", "tool": "find", "arg": "pattern", "expected": "string"}).to_string());
             };
-            let limit = args.get("limit").and_then(|l| l.as_u64()).unwrap_or(100);
+            let limit = match args.get("limit") {
+                None => 100,
+                Some(l) => match l.as_u64().filter(|n| *n >= 1) {
+                    Some(n) => n,
+                    None => return tool_result_error(id, &json!({"error": "bad_args", "tool": "find", "arg": "limit", "expected": "integer>=1"}).to_string()),
+                },
+            };
             json!({"op": "find", "pattern": pattern, "limit": limit})
         }
         "checkpoint" => json!({"op": "checkpoint"}),

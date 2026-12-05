@@ -85,7 +85,6 @@ fn main() {
     if missing_in_index == 0 && missing_on_disk == 0 {
         println!("SUBTREE VERIFIED: exact match");
     } else {
-        println!("SUBTREE MISMATCH 鈥?investigate above");
         std::process::exit(1);
     }
 }
