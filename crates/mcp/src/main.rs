@@ -73,8 +73,15 @@ fn daemon_error(vol: &str, phase: &str) -> String {
         .and_then(|t| serde_json::from_str::<Value>(t).ok())
         .and_then(|v| v.get("pid").and_then(|p| p.as_u64()))
         .map(|p| p as u32);
+    let booted = state
+        .as_deref()
+        .and_then(|t| serde_json::from_str::<Value>(t).ok())
+        .map(|v| v.get("port").is_some() && v.get("token").is_some())
+        .unwrap_or(false);
     let alive = pid.map(pid_alive).unwrap_or(false);
-    let status = if alive {
+    let status = if alive && booted {
+        "daemon_unresponsive"
+    } else if alive {
         "daemon_starting"
     } else {
         let via = try_bootstrap(vol);
@@ -201,7 +208,11 @@ fn call_tool(id: &Value, params: &Value) -> String {
     match call_daemon(volume, request) {
         Ok(response) => {
             let text = serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_string());
-            tool_result_text(id, &text, response)
+            if response.get("ok") == Some(&json!(false)) {
+                tool_result_error(id, &text)
+            } else {
+                tool_result_text(id, &text, response)
+            }
         }
         Err(message) => tool_result_error(id, &message),
     }

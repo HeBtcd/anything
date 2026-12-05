@@ -81,7 +81,7 @@ fn task_name(vol: &str) -> String {
 }
 
 fn daemon_alive(vol: &str) -> bool {
-    crate::daemon::call_daemon(vol, serde_json::json!({"op": "checkpoint"})).is_some()
+    crate::daemon::call_daemon(vol, serde_json::json!({"op": "checkpoint"})).is_ok()
 }
 
 pub fn run_elevated() -> Result<Value> {
@@ -154,14 +154,14 @@ pub fn self_elevate_and_relay() -> Result<Value> {
     if handle.is_null() {
         anyhow::bail!("elevated child handle missing");
     }
+    let mut code = 0u32;
     unsafe {
         WaitForSingleObject(handle, INFINITE);
-        let mut code = 0u32;
         GetExitCodeProcess(handle, &mut code);
         windows_sys::Win32::Foundation::CloseHandle(handle);
     }
     let text = std::fs::read_to_string(&result_path)
-        .context("elevated child wrote no result")?;
+        .with_context(|| format!("elevated child exit {code}"))?;
     let _ = std::fs::remove_file(&result_path);
     Ok(serde_json::from_str(&text)?)
 }

@@ -11,6 +11,7 @@ pub struct Shared {
     pub usn: RwLock<i64>,
     pub journal_id: u64,
     pub health: RwLock<&'static str>,
+    pub skipped: RwLock<u64>,
     pub token: String,
     pub ascii_fastpath: bool,
 }
@@ -78,7 +79,10 @@ fn drain_journal(
             }
         };
         for rec in batch.records() {
-            let (_a, _s, m) = anything_core::tail::apply_batch(&mut ix, rec);
+            let (_a, s, m) = anything_core::tail::apply_batch(&mut ix, rec);
+            if s > 0 {
+                *shared.skipped.write().unwrap() += s as u64;
+            }
             if m > max_usn {
                 max_usn = m;
             }
@@ -117,6 +121,7 @@ pub fn run(volspec: &str) -> Result<()> {
         usn: RwLock::new(scan_usn),
         journal_id: journal.usn_journal_id,
         health: RwLock::new("resyncing"),
+        skipped: RwLock::new(0),
         token: token.clone(),
         ascii_fastpath,
     });
@@ -130,12 +135,26 @@ pub fn run(volspec: &str) -> Result<()> {
         std::thread::spawn(move || {
             let vol = match anything_ntfs_io::Volume::open(&vol_path) {
                 Ok(v) => v,
-                Err(_) => return,
+                Err(_) => {
+                    *shared.health.write().unwrap() = "stale";
+                    return;
+                }
             };
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(150));
                 let from = *shared.usn.read().unwrap();
-                let _ = drain_journal(&vol, &shared, from);
+                match drain_journal(&vol, &shared, from) {
+                    Ok(_) => {
+                        if *shared.health.read().unwrap() == "stale" {
+                            *shared.health.write().unwrap() = "ready";
+                        }
+                    }
+                    Err(_) => {
+                        if *shared.health.read().unwrap() == "ready" {
+                            *shared.health.write().unwrap() = "stale";
+                        }
+                    }
+                }
             }
         });
     }
@@ -226,6 +245,7 @@ fn handle_request(line: &str, shared: &Arc<Shared>) -> String {
                 "ok": true,
                 "watermark": { "journal_id": shared.journal_id, "usn": usn },
                 "health": *shared.health.read().unwrap(),
+                "skipped": *shared.skipped.read().unwrap(),
             })
             .to_string()
         }
@@ -257,6 +277,7 @@ fn handle_since(req: &serde_json::Value, shared: &Arc<Shared>) -> String {
     };
     let ix = shared.index.read().unwrap();
     let mut raw: Vec<anything_core::merge::RawEvent> = Vec::new();
+    let mut skipped = 0u64;
     let mut max_usn = from_usn;
     let cap = 200_000usize;
     'outer: for batch in batches {
@@ -282,9 +303,17 @@ fn handle_since(req: &serde_json::Value, shared: &Arc<Shared>) -> String {
                 if usn > max_usn {
                     max_usn = usn;
                 }
-                let frn = parsed.file_id128().map(|f| f.low_u64()).unwrap_or(0);
-                let parent_frn = parsed.parent_file_id128().map(|f| f.low_u64()).unwrap_or(0);
-                let name = parsed.file_name().unwrap_or("").to_string();
+                let (Some(frn128), Some(parent128), Some(name)) = (
+                    parsed.file_id128(),
+                    parsed.parent_file_id128(),
+                    parsed.file_name(),
+                ) else {
+                    skipped += 1;
+                    continue;
+                };
+                let frn = frn128.low_u64();
+                let parent_frn = parent128.low_u64();
+                let name = name.to_string();
                 let parent_slot = anything_core::index::frn_slot(parent_frn);
                 let parent_path = ix
                     .path_of(parent_slot, 0)
@@ -339,7 +368,7 @@ fn handle_since(req: &serde_json::Value, shared: &Arc<Shared>) -> String {
     let watermark_usn = if merged_truncated {
         merged[events.len()].first_usn
     } else if raw_truncated {
-        from_usn
+        merged.last().map(|e| e.first_usn).unwrap_or(max_usn)
     } else {
         max_usn
     };
@@ -347,6 +376,7 @@ fn handle_since(req: &serde_json::Value, shared: &Arc<Shared>) -> String {
         "ok": true,
         "raw_events": raw.len(),
         "semantic_events": merged.len(),
+        "skipped": skipped,
         "truncated": truncated,
         "events": events,
         "watermark": { "journal_id": jid, "usn": watermark_usn },
@@ -375,35 +405,64 @@ fn is_journal_wrap(e: &anything_ntfs_io::Error) -> bool {
     matches!(e, anything_ntfs_io::Error::Os(os) if os.code == ERROR_JOURNAL_ENTRY_DELETED)
 }
 
+fn io_error_kind(e: &anything_ntfs_io::Error) -> &'static str {
+    use anything_ntfs_io::Error as E;
+    match e {
+        E::Os(_) => "os",
+        E::InvalidVolumePath(_) => "invalid_volume_path",
+        E::InvalidGuid(_) => "invalid_guid",
+        E::InvalidInput { .. } => "invalid_input",
+        E::BufferTooLarge { .. } => "buffer_too_large",
+        E::TruncatedOutput { .. } => "truncated_output",
+        E::MalformedOutput { .. } => "malformed_output",
+        E::NoProgress { .. } => "no_progress",
+        E::LockPoisoned => "lock_poisoned",
+    }
+}
+
 fn os_error_fields(e: &anything_ntfs_io::Error) -> serde_json::Value {
     match e {
         anything_ntfs_io::Error::Os(os) => {
             serde_json::json!({"operation": os.operation, "os_error": os.code})
         }
-        _ => serde_json::json!({}),
+        other => serde_json::json!({"kind": io_error_kind(other)}),
     }
 }
 
-pub fn call_daemon(volspec: &str, mut req: serde_json::Value) -> Option<serde_json::Value> {
-    let sf = state_file(volspec).ok()?;
-    let state: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(sf).ok()?).ok()?;
-    let port = state.get("port")?.as_u64()? as u16;
-    let token = state.get("token")?.as_str()?;
-    req.as_object_mut()?
+pub fn call_daemon(
+    volspec: &str,
+    mut req: serde_json::Value,
+) -> std::result::Result<serde_json::Value, &'static str> {
+    let sf = state_file(volspec).map_err(|_| "state_path")?;
+    let state: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(sf).map_err(|_| "state_read")?,
+    )
+    .map_err(|_| "state_parse")?;
+    let port = state
+        .get("port")
+        .and_then(|p| p.as_u64())
+        .ok_or("state_incomplete")? as u16;
+    let token = state.get("token").and_then(|t| t.as_str()).ok_or("state_incomplete")?;
+    req.as_object_mut()
+        .ok_or("bad_request")?
         .insert("token".to_string(), serde_json::json!(token));
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).map_err(|_| "connect")?;
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(30)))
-        .ok()?;
+        .map_err(|_| "connect")?;
     use std::io::Write as _;
-    writeln!(stream, "{}", req).ok()?;
+    writeln!(stream, "{}", req).map_err(|_| "write")?;
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
-    reader.read_line(&mut line).ok()?;
-    serde_json::from_str(&line).ok()
+    reader.read_line(&mut line).map_err(|_| "read")?;
+    serde_json::from_str(&line).map_err(|_| "response_parse")
 }
 
-pub fn query_daemon(volspec: &str, pattern: &str, limit: usize) -> Option<serde_json::Value> {
+pub fn query_daemon(
+    volspec: &str,
+    pattern: &str,
+    limit: usize,
+) -> std::result::Result<serde_json::Value, &'static str> {
     call_daemon(
         volspec,
         serde_json::json!({"op": "find", "pattern": pattern, "limit": limit}),

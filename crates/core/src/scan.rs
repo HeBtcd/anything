@@ -70,12 +70,12 @@ fn read_record_at(
     })
 }
 
-fn extents_of(rec: &FileRecord) -> Option<Vec<(u64, u64, u64)>> {
-    let attrs = anything_ntfs_parse::attributes(rec).ok()?;
+fn extents_of(rec: &FileRecord) -> ScanResult<Vec<(u64, u64, u64)>> {
+    let attrs = anything_ntfs_parse::attributes(rec)?;
     for attr in &attrs {
         if attr.attribute_type == AttributeType::Data && attr.name.is_none() {
             if let Some(nr) = attr.non_resident() {
-                let runs = decode(nr.data_runs).ok()?;
+                let runs = decode(nr.data_runs)?;
                 let mut out = vec![];
                 for r in runs {
                     if let Some(lcn) = r.lcn {
@@ -83,12 +83,12 @@ fn extents_of(rec: &FileRecord) -> Option<Vec<(u64, u64, u64)>> {
                     }
                 }
                 if !out.is_empty() {
-                    return Some(out);
+                    return Ok(out);
                 }
             }
         }
     }
-    None
+    Err(ScanError::Malformed)
 }
 
 pub fn scan_volume(vol: &Volume, volume_guid: [u8; 16]) -> ScanResult<ColdScan> {
@@ -105,7 +105,7 @@ pub fn scan_volume(vol: &Volume, volume_guid: [u8; 16]) -> ScanResult<ColdScan> 
     vol.read_exact_at(boot.mft_lcn * cluster, &mut recbuf)?;
     let rec0 =
         FileRecord::parse(&recbuf, true)?;
-    let extents = extents_of(&rec0).ok_or(ScanError::Malformed)?;
+    let extents = extents_of(&rec0)?;
 
     let mft_bytes = {
         let attrs = anything_ntfs_parse::attributes(&rec0)

@@ -220,6 +220,15 @@ fn run_index_benchmark(files: usize, fanout: usize, needle: &str, iterations: us
 }
 
 
+fn daemon_phase_error(phase: &str, vol: &str) -> serde_json::Value {
+    let kind = if matches!(phase, "read" | "response_parse" | "write") {
+        "daemon_unresponsive"
+    } else {
+        "daemon_not_running"
+    };
+    serde_json::json!({"error": kind, "phase": phase, "volume": vol})
+}
+
 fn err_exit(payload: serde_json::Value) -> ! {
     eprintln!("{}", serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string()));
     std::process::exit(2);
@@ -271,8 +280,8 @@ fn main() -> Result<()> {
         }
         Cmd::Checkpoint { vol } => {
             match daemon::call_daemon(&vol, serde_json::json!({"op": "checkpoint"})) {
-                Some(resp) => println!("{}", serde_json::to_string(&resp)?),
-                None => err_exit(serde_json::json!({"error": "daemon_not_running", "volume": vol})),
+                Ok(resp) => println!("{}", serde_json::to_string(&resp)?),
+                Err(phase) => err_exit(daemon_phase_error(phase, &vol)),
             }
         }
         Cmd::Since { usn, vol } => {
@@ -280,7 +289,7 @@ fn main() -> Result<()> {
                 &vol,
                 serde_json::json!({"op": "since", "usn": usn, "vol": vol}),
             ) {
-                Some(resp) => {
+                Ok(resp) => {
                     if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) {
                         println!("{}", serde_json::to_string_pretty(&resp)?);
                     } else {
@@ -288,7 +297,7 @@ fn main() -> Result<()> {
                         std::process::exit(2);
                     }
                 }
-                None => err_exit(serde_json::json!({"error": "daemon_not_running", "volume": vol})),
+                Err(phase) => err_exit(daemon_phase_error(phase, &vol)),
             }
         }
         Cmd::Await {
@@ -298,7 +307,7 @@ fn main() -> Result<()> {
         } => {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
             loop {
-                if let Some(resp) = daemon::query_daemon(&vol, &pattern, 5) {
+                if let Ok(resp) = daemon::query_daemon(&vol, &pattern, 5) {
                     if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) {
                         let total = resp
                             .get("total_matches")
@@ -340,8 +349,8 @@ fn main() -> Result<()> {
             json,
         } => {
             if ext.is_empty() && path.is_none() {
-                if let Some(resp) = daemon::query_daemon(&vol, &pattern, max_results) {
-                    if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                match daemon::query_daemon(&vol, &pattern, max_results) {
+                    Ok(resp) if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
                         if json {
                             println!("{}", serde_json::to_string(&resp)?);
                         } else {
@@ -363,6 +372,12 @@ fn main() -> Result<()> {
                         }
                         return Ok(());
                     }
+                    Ok(resp) => {
+                        eprintln!("{}", serde_json::to_string(&resp)?);
+                        std::process::exit(2);
+                    }
+                    Err(phase) if matches!(phase, "connect" | "state_read" | "state_path" | "state_incomplete") => {}
+                    Err(phase) => err_exit(daemon_phase_error(phase, &vol)),
                 }
             }
             let v = anything_ntfs_io::Volume::open(&vol)?;
