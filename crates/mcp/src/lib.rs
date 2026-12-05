@@ -80,6 +80,6 @@ pub fn initialize_result(server_name: &str, version: &str) -> Value {
         "protocolVersion": PROTOCOL_VERSION,
         "capabilities": {"tools": {"listChanged": false}},
         "serverInfo": {"name": server_name, "version": version},
-        "instructions": "Filename/index search over a live NTFS index. Prefer these tools over recursive directory scans. Every response carries a watermark and health field: treat non-ready health as authoritative staleness information, never ignore it."
+        "instructions": "Filename/index search over a live NTFS index. Prefer these tools over recursive directory scans. health other than \"ready\" means results may be stale."
     })
 }

@@ -11,7 +11,6 @@ fn main() {
             .map(|u| *u.as_bytes())
             .unwrap_or([0u8; 16])
     };
-    eprintln!("scanning {}...", volspec);
     let scan = anything_core::scan::scan_volume(&vol, guid_bytes).expect("scan");
     eprintln!(
         "scanned: in_use={} torn={} errors={} alist={} ext={}",

@@ -5,7 +5,6 @@ fn main() {
     let subtree = std::env::args().nth(2).expect("tree root");
     let vol = anything_ntfs_io::Volume::open(&letter).expect("volume open");
     let guid = anything_ntfs_io::volume_guid(&letter).expect("guid");
-    eprintln!("scanning...");
     let scan = anything_core::scan::scan_volume(&vol, *guid.as_bytes()).expect("scan");
     let index = scan.index;
     let up = scan.upcase;

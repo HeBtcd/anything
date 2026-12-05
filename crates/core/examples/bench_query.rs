@@ -5,9 +5,7 @@ fn main() {
     let needle = std::env::args().nth(2).unwrap_or_else(|| "cargo".into());
     let vol = anything_ntfs_io::Volume::open(&letter).expect("volume open");
     let guid = anything_ntfs_io::volume_guid(&letter).expect("guid");
-    eprintln!("scanning...");
     let scan = anything_core::scan::scan_volume(&vol, *guid.as_bytes()).expect("scan");
-    eprintln!("scanned, benchmarking...");
 
     let upcase = |units: &[u16]| -> Vec<u16> { scan.upcase.upcase_units(units) };
     let test: Vec<u16> = (b'a'..=b'z').map(|c| c as u16).collect();

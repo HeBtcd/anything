@@ -175,10 +175,10 @@ fn serve_conn(stream: TcpStream, shared: Arc<Shared>) -> Result<()> {
 fn handle_request(line: &str, shared: &Arc<Shared>) -> String {
     let req: serde_json::Value = match serde_json::from_str(line) {
         Ok(v) => v,
-        Err(e) => return err_json("bad_json", &format!("{}", e)),
+        Err(e) => return err_json_with("bad_json", serde_json::json!({"line": e.line(), "column": e.column()})),
     };
     if req.get("token").and_then(|t| t.as_str()) != Some(shared.token.as_str()) {
-        return err_json("unauthorized", "bad token");
+        return err_json("unauthorized");
     }
     match req.get("op").and_then(|o| o.as_str()) {
         Some("find") => {
@@ -230,18 +230,18 @@ fn handle_request(line: &str, shared: &Arc<Shared>) -> String {
         }
         Some("since") => handle_since(&req, shared),
         Some("ping") => serde_json::json!({"ok": true}).to_string(),
-        _ => err_json("unknown_op", "op must be find|since|checkpoint|ping"),
+        _ => err_json("unknown_op"),
     }
 }
 
 fn handle_since(req: &serde_json::Value, shared: &Arc<Shared>) -> String {
     let Some(from_usn) = req.get("usn").and_then(|u| u.as_i64()) else {
-        return err_json("bad_args", "since requires integer usn");
+        return err_json_with("bad_args", serde_json::json!({"op": "since", "arg": "usn", "expected": "integer"}));
     };
     let volspec = req.get("vol").and_then(|v| v.as_str()).unwrap_or("C");
     let vol = match anything_ntfs_io::Volume::open(volspec) {
         Ok(v) => v,
-        Err(e) => return err_json("vol_open", &format!("{}", e)),
+        Err(e) => return err_json_with("vol_open", os_error_fields(&e)),
     };
     let jid = shared.journal_id;
     let opts = anything_ntfs_io::ReadUsnOptions::immediate(from_usn, 0xFFFF_FFFF, jid);
@@ -250,12 +250,9 @@ fn handle_since(req: &serde_json::Value, shared: &Arc<Shared>) -> String {
         Err(e) => {
             let msg = format!("{}", e);
             if msg.contains("1181") || msg.to_lowercase().contains("deleted") {
-                return err_json(
-                    "journal_wrapped",
-                    "the requested position is older than journal retention; re-checkpoint",
-                );
+                return err_json_with("journal_wrapped", serde_json::json!({"recovery": "checkpoint"}));
             }
-            return err_json("journal_read", &msg);
+            return err_json_with("journal_read", os_error_fields(&e));
         }
     };
     let ix = shared.index.read().unwrap();
@@ -343,8 +340,27 @@ fn handle_since(req: &serde_json::Value, shared: &Arc<Shared>) -> String {
     .to_string()
 }
 
-fn err_json(code: &str, msg: &str) -> String {
-    serde_json::json!({"ok": false, "error": {"code": code, "message": msg}}).to_string()
+fn err_json(code: &str) -> String {
+    serde_json::json!({"ok": false, "error": {"code": code}}).to_string()
+}
+
+fn err_json_with(code: &str, extra: serde_json::Value) -> String {
+    let mut err = serde_json::json!({"code": code});
+    if let (Some(obj), Some(x)) = (err.as_object_mut(), extra.as_object()) {
+        for (k, v) in x {
+            obj.insert(k.clone(), v.clone());
+        }
+    }
+    serde_json::json!({"ok": false, "error": err}).to_string()
+}
+
+fn os_error_fields(e: &anything_ntfs_io::Error) -> serde_json::Value {
+    match e {
+        anything_ntfs_io::Error::Os(os) => {
+            serde_json::json!({"operation": os.operation, "os_error": os.code})
+        }
+        _ => serde_json::json!({}),
+    }
 }
 
 pub fn call_daemon(volspec: &str, mut req: serde_json::Value) -> Option<serde_json::Value> {

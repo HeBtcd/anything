@@ -2,10 +2,8 @@ use std::time::Instant;
 
 fn main() {
     let letter = std::env::args().nth(1).unwrap_or_else(|| "C".into());
-    eprintln!("opening volume {}...", letter);
     let vol = anything_ntfs_io::Volume::open(&letter).expect("volume open");
     let guid = anything_ntfs_io::volume_guid(&letter).expect("volume guid");
-    eprintln!("scanning...");
     let t0 = Instant::now();
     let scan = anything_core::scan::scan_volume(&vol, guid_bytes(&guid)).expect("scan");
     let elapsed = t0.elapsed();

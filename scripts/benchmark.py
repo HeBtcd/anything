@@ -57,7 +57,7 @@ def walkdir_benchmark(root, needle, iterations):
                     count += 1
         samples.append((time.perf_counter_ns() - started) / 1_000_000)
     result = stats(samples, count)
-    result["measurement"] = "cold recursive filesystem traversal per iteration using Python os.walk"
+    result["measurement"] = "cold_fs_traversal"
     return result
 
 def subprocess_benchmark(command, iterations, measurement):
@@ -98,7 +98,7 @@ def anything_benchmark(executable, files, fanout, needle, iterations):
         return {"status": "error", "stderr": f"invalid JSON from anything bench-index: {exc}"}
     payload["status"] = "ok"
     payload["process_wall_ms"] = wall_ms
-    payload["measurement"] = "warm synthetic in-memory index query timings reported by anything bench-index; process wall time includes index construction"
+    payload["measurement"] = "warm_index_query"
     return payload
 
 def default_anything():
@@ -112,7 +112,7 @@ def default_anything():
     return shutil.which("anything")
 
 def main():
-    parser = argparse.ArgumentParser(description="Deterministic generated-tree benchmark for anything and available filesystem search baselines.")
+    parser = argparse.ArgumentParser()
     parser.add_argument("--files", type=int, default=20000)
     parser.add_argument("--fanout", type=int, default=100)
     parser.add_argument("--needle", default="needle")
@@ -138,12 +138,6 @@ def main():
                 "name_rule": "indexes congruent to 0, 1, or 2 modulo 97 are needle_NNNNNN.txt; all others are file_NNNNNN.dat",
             },
             "competitors": {},
-            "notes": [
-                "Generation time is excluded from every measurement.",
-                "python-os.walk and fd perform cold filesystem traversal; anything bench-index reports warm in-memory query latency and separately reports index construction.",
-                "Everything is queried only when es or es.exe is available and the Everything service is already indexing the generated tree; its count can legitimately lag behind filesystem truth.",
-                "No measurement in this script is a raw MFT scan benchmark unless the anything executable itself is performing one; bench-index is a deterministic synthetic index harness.",
-            ],
         }
         anything = args.anything or default_anything()
         if anything:
@@ -156,7 +150,7 @@ def main():
             results["competitors"]["fd"] = subprocess_benchmark(
                 [fd, "--color", "never", "--hidden", "--no-ignore", args.needle, str(tree)],
                 args.iterations,
-                "cold subprocess filesystem traversal per iteration",
+                "cold_fs_traversal",
             )
         else:
             results["competitors"]["fd"] = {"status": "skipped", "reason": "fd executable not found on PATH"}
@@ -167,7 +161,7 @@ def main():
             results["competitors"]["everything"] = subprocess_benchmark(
                 [es, "-path", str(tree.resolve()), args.needle],
                 args.iterations,
-                "warm Everything index query through es.exe subprocess; service update latency is outside the measurement",
+                "warm_external_index_query",
             )
         else:
             results["competitors"]["everything"] = {"status": "skipped", "reason": "es executable not found on PATH; Everything comparison requires Everything installed and running"}

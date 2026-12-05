@@ -6,7 +6,6 @@ fn main() {
     let letter = std::env::args().nth(1).unwrap_or_else(|| "C".into());
     let vol = Volume::open(&letter).expect("volume open");
     let guid = anything_ntfs_io::volume_guid(&letter).expect("guid");
-    eprintln!("cold scanning...");
     let scan = anything_core::scan::scan_volume(&vol, *guid.as_bytes()).expect("scan");
     let mut index = scan.index;
     let scan_usn = scan.outcome.watermark.usn;

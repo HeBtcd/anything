@@ -112,9 +112,7 @@ fn connect_daemon(vol: &str, mut req: Value) -> Result<Value, String> {
         .get("token")
         .and_then(|t| t.as_str())
         .ok_or_else(|| "state_incomplete".to_string())?;
-    req.as_object_mut()
-        .ok_or_else(|| "internal request was not an object".to_string())?
-        .insert("token".to_string(), json!(token));
+    req["token"] = json!(token);
     let mut stream = TcpStream::connect(("127.0.0.1", port)).map_err(|_| "connect".to_string())?;
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(30)))
@@ -133,7 +131,6 @@ fn tools_list() -> Value {
         "tools": [
             {
                 "name": "find",
-                "description": "Find files and directories by case-folded NTFS name substring through the resident anything index daemon.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -146,7 +143,6 @@ fn tools_list() -> Value {
             },
             {
                 "name": "checkpoint",
-                "description": "Return the current NTFS USN journal watermark and index health.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {"volume": {"type": "string", "default": "C"}}
@@ -154,7 +150,6 @@ fn tools_list() -> Value {
             },
             {
                 "name": "since",
-                "description": "Return semantic file changes since a checkpoint USN, bounded by journal retention.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -178,7 +173,7 @@ fn call_tool(id: &Value, params: &Value) -> String {
     let request = match name {
         "find" => {
             let Some(pattern) = args.get("pattern").and_then(|p| p.as_str()) else {
-                return tool_result_error(id, "find requires string argument pattern");
+                return tool_result_error(id, &json!({"error": "bad_args", "tool": "find", "arg": "pattern", "expected": "string"}).to_string());
             };
             let limit = args.get("limit").and_then(|l| l.as_u64()).unwrap_or(100);
             json!({"op": "find", "pattern": pattern, "limit": limit})
@@ -186,11 +181,11 @@ fn call_tool(id: &Value, params: &Value) -> String {
         "checkpoint" => json!({"op": "checkpoint"}),
         "since" => {
             let Some(usn) = args.get("usn").and_then(|u| u.as_i64()) else {
-                return tool_result_error(id, "since requires integer argument usn");
+                return tool_result_error(id, &json!({"error": "bad_args", "tool": "since", "arg": "usn", "expected": "integer"}).to_string());
             };
             json!({"op": "since", "usn": usn, "vol": volume})
         }
-        _ => return tool_result_error(id, "unknown tool"),
+        _ => return tool_result_error(id, &json!({"error": "unknown_tool", "tool": name}).to_string()),
     };
     match call_daemon(volume, request) {
         Ok(response) => {

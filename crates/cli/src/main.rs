@@ -140,7 +140,7 @@ fn synthetic_index(files: usize, fanout: usize) -> Index {
 
 fn run_index_benchmark(files: usize, fanout: usize, needle: &str, iterations: usize) -> Result<()> {
     if files == 0 || fanout == 0 || iterations == 0 {
-        anyhow::bail!("files, fanout, and iterations must be nonzero");
+        err_exit(serde_json::json!({"error": "bad_args", "args": ["files", "fanout", "iterations"], "expected": "nonzero"}));
     }
     let build_start = std::time::Instant::now();
     let ix = synthetic_index(files, fanout);
@@ -221,6 +221,12 @@ fn run_index_benchmark(files: usize, fanout: usize, needle: &str, iterations: us
     Ok(())
 }
 
+
+fn err_exit(payload: serde_json::Value) -> ! {
+    eprintln!("{}", serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string()));
+    std::process::exit(2);
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
     match args.cmd {
@@ -268,11 +274,7 @@ fn main() -> Result<()> {
         Cmd::Checkpoint { vol } => {
             match daemon::call_daemon(&vol, serde_json::json!({"op": "checkpoint"})) {
                 Some(resp) => println!("{}", serde_json::to_string(&resp)?),
-                None => anyhow::bail!(
-                    "daemon not running for volume {}; start with: anything daemon --vol {}",
-                    vol,
-                    vol
-                ),
+                None => err_exit(serde_json::json!({"error": "daemon_not_running", "volume": vol})),
             }
         }
         Cmd::Since { usn, vol, raw } => {
@@ -289,7 +291,7 @@ fn main() -> Result<()> {
                         std::process::exit(2);
                     }
                 }
-                None => anyhow::bail!("daemon not running for volume {}", vol),
+                None => err_exit(serde_json::json!({"error": "daemon_not_running", "volume": vol})),
             }
         }
         Cmd::Await {
@@ -318,7 +320,7 @@ fn main() -> Result<()> {
                     }
                 }
                 if std::time::Instant::now() >= deadline {
-                    anyhow::bail!("timeout: pattern never appeared: {}", pattern);
+                    err_exit(serde_json::json!({"error": "timeout", "pattern": pattern}));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(250));
             }
@@ -367,9 +369,6 @@ fn main() -> Result<()> {
                 }
                 if json {
                 } else {
-                    eprintln!(
-                        "[daemon not running — cold scan fallback; start with: anything daemon]"
-                    );
                 }
             }
             let v = anything_ntfs_io::Volume::open(&vol)?;
@@ -425,12 +424,6 @@ fn main() -> Result<()> {
                 );
                 for line in &folded.lines {
                     println!("{}", line);
-                }
-                if folded.header_only {
-                    println!(
-                        "[budget too small for any rows; total_matches={} exact]",
-                        total
-                    );
                 }
             }
         }

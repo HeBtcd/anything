@@ -13,7 +13,7 @@ fn main() {
             }
         }
     }
-    if let Err(e) = daemon::run(&vol) {
+    if let Err(_e) = daemon::run(&vol) {
         std::process::exit(1);
     }
 }
