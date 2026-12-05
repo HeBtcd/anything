@@ -37,7 +37,7 @@ fn pid_alive(pid: u32) -> bool {
 
 fn anything_exe() -> Option<std::path::PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    Some(exe.parent()?.join("anything.exe"))
+    Some(exe.parent()?.join("anythingd.exe"))
 }
 
 fn try_bootstrap(vol: &str) -> &'static str {
@@ -53,14 +53,11 @@ fn try_bootstrap(vol: &str) -> &'static str {
         return "task";
     }
     if let Some(exe) = anything_exe() {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let spawned = std::process::Command::new(exe)
-            .args(["daemon", "--vol", vol])
+            .args(["--vol", vol])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
             .spawn();
         if spawned.is_ok() {
             return "spawn";

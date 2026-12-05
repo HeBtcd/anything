@@ -7,6 +7,10 @@ edition.workspace = true
 name = "anything"
 path = "src/main.rs"
 
+[[bin]]
+name = "anythingd"
+path = "src/bin/anythingd.rs"
+
 [dependencies]
 anything-core = { path = "../core" }
 anything-ntfs-io = { path = "../ntfs-io" }

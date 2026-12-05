@@ -82,17 +82,6 @@ fn drain_journal(
     Ok(max_usn)
 }
 
-fn free_owned_console() {
-    use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
-    unsafe {
-        let mut procs = [0u32; 2];
-        let count = GetConsoleProcessList(procs.as_mut_ptr(), 2);
-        if count == 1 {
-            FreeConsole();
-        }
-    }
-}
-
 fn write_scanning_state(volspec: &str) {
     if let Ok(sf) = state_file(volspec) {
         let state = serde_json::json!({
@@ -106,7 +95,6 @@ fn write_scanning_state(volspec: &str) {
 }
 
 pub fn run(volspec: &str) -> Result<()> {
-    free_owned_console();
     write_scanning_state(volspec);
     let vol = anything_ntfs_io::Volume::open(volspec)?;
     let guid = anything_ntfs_io::volume_guid(volspec)?;

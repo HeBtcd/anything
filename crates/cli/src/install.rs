@@ -86,11 +86,12 @@ fn daemon_alive(vol: &str) -> bool {
 
 pub fn run_elevated() -> Result<Value> {
     let exe = std::env::current_exe().context("current_exe")?;
-    let exe = exe.to_string_lossy().to_string();
+    let launcher = exe.parent().map(|d| d.join("anythingd.exe")).unwrap();
+    let launcher = launcher.to_string_lossy().to_string();
     let mut vols = Vec::new();
     for vol in ntfs_fixed_volumes() {
         let tn = task_name(&vol);
-        let tr = format!("\"{}\" daemon --vol {}", exe, vol);
+        let tr = format!("\"{}\" daemon --vol {}", launcher, vol);
         let registered = schtasks(&[
             "/create".into(),
             "/tn".into(),
