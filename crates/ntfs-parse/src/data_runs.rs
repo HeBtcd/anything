@@ -23,14 +23,13 @@ pub fn decode(input: &[u8]) -> Result<Vec<DataRun>> {
     loop {
         let header_offset = pos;
         let header = *input.get(pos).ok_or(ParseError::Truncated {
-            context: "data run terminator",
             offset: pos,
             needed: 1,
             available: input.len(),
         })?;
         pos = pos
             .checked_add(1)
-            .ok_or(ParseError::IntegerOverflow("data run cursor"))?;
+            .ok_or(ParseError::IntegerOverflow)?;
 
         if header == 0 {
             break;
@@ -41,13 +40,11 @@ pub fn decode(input: &[u8]) -> Result<Vec<DataRun>> {
         if length_size == 0 {
             return Err(ParseError::InvalidDataRun {
                 offset: header_offset,
-                reason: "run length field has zero width",
             });
         }
         if length_size > 8 || offset_size > 8 {
             return Err(ParseError::InvalidDataRun {
                 offset: header_offset,
-                reason: "run field width exceeds eight bytes",
             });
         }
 
@@ -55,10 +52,9 @@ pub fn decode(input: &[u8]) -> Result<Vec<DataRun>> {
             .get(
                 pos..pos
                     .checked_add(length_size)
-                    .ok_or(ParseError::IntegerOverflow("data run length cursor"))?,
+                    .ok_or(ParseError::IntegerOverflow)?,
             )
             .ok_or(ParseError::Truncated {
-                context: "data run length",
                 offset: pos,
                 needed: length_size,
                 available: input.len(),
@@ -67,16 +63,15 @@ pub fn decode(input: &[u8]) -> Result<Vec<DataRun>> {
         for (shift, byte) in length_bytes.iter().enumerate() {
             length |= u64::from(*byte)
                 .checked_shl(u32::try_from(shift).unwrap_or(0).saturating_mul(8))
-                .ok_or(ParseError::IntegerOverflow("data run length"))?;
+                .ok_or(ParseError::IntegerOverflow)?;
         }
         pos = pos
             .checked_add(length_size)
-            .ok_or(ParseError::IntegerOverflow("data run cursor"))?;
+            .ok_or(ParseError::IntegerOverflow)?;
 
         if length == 0 {
             return Err(ParseError::InvalidDataRun {
                 offset: header_offset,
-                reason: "zero-length run",
             });
         }
 
@@ -84,10 +79,9 @@ pub fn decode(input: &[u8]) -> Result<Vec<DataRun>> {
             .get(
                 pos..pos
                     .checked_add(offset_size)
-                    .ok_or(ParseError::IntegerOverflow("data run offset cursor"))?,
+                    .ok_or(ParseError::IntegerOverflow)?,
             )
             .ok_or(ParseError::Truncated {
-                context: "data run signed offset",
                 offset: pos,
                 needed: offset_size,
                 available: input.len(),
@@ -99,27 +93,25 @@ pub fn decode(input: &[u8]) -> Result<Vec<DataRun>> {
         };
         pos = pos
             .checked_add(offset_size)
-            .ok_or(ParseError::IntegerOverflow("data run cursor"))?;
+            .ok_or(ParseError::IntegerOverflow)?;
 
         let vcn = current_vcn;
         current_vcn = current_vcn
             .checked_add(length)
-            .ok_or(ParseError::IntegerOverflow("data run VCN accumulation"))?;
+            .ok_or(ParseError::IntegerOverflow)?;
 
         let lcn = if let Some(delta) = delta {
             current_lcn = current_lcn
                 .checked_add(delta)
-                .ok_or(ParseError::IntegerOverflow("data run LCN accumulation"))?;
+                .ok_or(ParseError::IntegerOverflow)?;
             if current_lcn < 0 {
                 return Err(ParseError::InvalidDataRun {
                     offset: header_offset,
-                    reason: "resulting LCN is negative",
                 });
             }
             Some(
                 u64::try_from(current_lcn).map_err(|_| ParseError::InvalidDataRun {
                     offset: header_offset,
-                    reason: "resulting LCN does not fit u64",
                 })?,
             )
         } else {
@@ -163,7 +155,7 @@ fn reject_overlapping_extents(runs: &[DataRun]) -> Result<()> {
         if let Some(start) = run.lcn {
             let end = start
                 .checked_add(run.length)
-                .ok_or(ParseError::IntegerOverflow("data run physical extent end"))?;
+                .ok_or(ParseError::IntegerOverflow)?;
             extents.push((start, end));
         }
     }
@@ -174,7 +166,6 @@ fn reject_overlapping_extents(runs: &[DataRun]) -> Result<()> {
         if next.0 < previous.1 {
             return Err(ParseError::InvalidDataRun {
                 offset: 0,
-                reason: "non-sparse physical extents overlap",
             });
         }
     }

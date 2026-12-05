@@ -2,26 +2,29 @@ use crate::extract::extract;
 use crate::index::{Index, RecordData};
 use crate::watermark::Watermark;
 use anything_ntfs_io::{UsnJournal, Volume};
-use anything_ntfs_parse::{data_runs::decode, AttributeType, BootSector, FileRecord, UpCaseTable};
+use anything_ntfs_parse::{data_runs::decode, AttributeType, BootSector, FileRecord, ParseError, UpCaseTable};
 
 #[derive(Debug)]
 pub enum ScanError {
     Io(anything_ntfs_io::Error),
-    Malformed(&'static str),
+    Parse(ParseError),
+    Malformed,
 }
 
 impl std::fmt::Display for ScanError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ScanError::Io(e) => write!(f, "io: {}", e),
-            ScanError::Malformed(m) => write!(f, "malformed volume structure: {}", m),
-        }
+        write!(f, "{:?}", self)
     }
 }
 impl std::error::Error for ScanError {}
 impl From<anything_ntfs_io::Error> for ScanError {
     fn from(e: anything_ntfs_io::Error) -> Self {
         ScanError::Io(e)
+    }
+}
+impl From<ParseError> for ScanError {
+    fn from(e: ParseError) -> Self {
+        ScanError::Parse(e)
     }
 }
 pub type ScanResult<T> = Result<T, ScanError>;
@@ -94,19 +97,19 @@ pub fn scan_volume(vol: &Volume, volume_guid: [u8; 16]) -> ScanResult<ColdScan> 
 
     let mut boot_buf = [0u8; 512];
     vol.read_exact_at(0, &mut boot_buf)?;
-    let boot = BootSector::parse(&boot_buf).map_err(|_| ScanError::Malformed("boot sector"))?;
+    let boot = BootSector::parse(&boot_buf)?;
     let cluster = boot.cluster_size as u64;
     let recsize = boot.file_record_size as u64;
 
     let mut recbuf = vec![0u8; recsize as usize];
     vol.read_exact_at(boot.mft_lcn * cluster, &mut recbuf)?;
     let rec0 =
-        FileRecord::parse(&recbuf, true).map_err(|_| ScanError::Malformed("mft record 0"))?;
-    let extents = extents_of(&rec0).ok_or(ScanError::Malformed("mft data runs"))?;
+        FileRecord::parse(&recbuf, true)?;
+    let extents = extents_of(&rec0).ok_or(ScanError::Malformed)?;
 
     let mft_bytes = {
         let attrs = anything_ntfs_parse::attributes(&rec0)
-            .map_err(|_| ScanError::Malformed("mft record 0 attrs"))?;
+            ?;
         let mut size = 0u64;
         for attr in &attrs {
             if attr.attribute_type == AttributeType::Data && attr.name.is_none() {
@@ -118,7 +121,7 @@ pub fn scan_volume(vol: &Volume, volume_guid: [u8; 16]) -> ScanResult<ColdScan> 
         size
     };
     if mft_bytes == 0 {
-        return Err(ScanError::Malformed("mft real size zero"));
+        return Err(ScanError::Malformed);
     }
     let total_records = (mft_bytes / recsize) as usize;
 
@@ -128,7 +131,7 @@ pub fn scan_volume(vol: &Volume, volume_guid: [u8; 16]) -> ScanResult<ColdScan> 
             bytes[i * 2] = (i & 0xff) as u8;
             bytes[i * 2 + 1] = (i >> 8) as u8;
         }
-        UpCaseTable::parse(&bytes).expect("identity table is well-formed")
+        UpCaseTable::parse(&bytes).unwrap()
     };
 
     let mut index = Index::new(scan_start_usn);

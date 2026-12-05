@@ -26,54 +26,52 @@ pub struct StandardInformation {
 pub fn parse_standard_information(value: &[u8]) -> Result<StandardInformation> {
     if value.len() < 0x24 {
         return Err(ParseError::Truncated {
-            context: "$STANDARD_INFORMATION",
             offset: 0,
             needed: 0x24,
             available: value.len(),
         });
     }
     Ok(StandardInformation {
-        creation_time: i64_at(value, 0x00, "standard information creation time")?,
-        modification_time: i64_at(value, 0x08, "standard information modification time")?,
-        mft_change_time: i64_at(value, 0x10, "standard information MFT change time")?,
-        access_time: i64_at(value, 0x18, "standard information access time")?,
-        file_attributes: u32_at(value, 0x20, "standard information file attributes")?,
+        creation_time: i64_at(value, 0x00)?,
+        modification_time: i64_at(value, 0x08)?,
+        mft_change_time: i64_at(value, 0x10)?,
+        access_time: i64_at(value, 0x18)?,
+        file_attributes: u32_at(value, 0x20)?,
         maximum_versions: if value.len() >= 0x28 {
             Some(u32_at(
                 value,
-                0x24,
-                "standard information maximum versions",
+                0x24
             )?)
         } else {
             None
         },
         version_number: if value.len() >= 0x2c {
-            Some(u32_at(value, 0x28, "standard information version number")?)
+            Some(u32_at(value, 0x28)?)
         } else {
             None
         },
         class_id: if value.len() >= 0x30 {
-            Some(u32_at(value, 0x2c, "standard information class id")?)
+            Some(u32_at(value, 0x2c)?)
         } else {
             None
         },
         owner_id: if value.len() >= 0x34 {
-            Some(u32_at(value, 0x30, "standard information owner id")?)
+            Some(u32_at(value, 0x30)?)
         } else {
             None
         },
         security_id: if value.len() >= 0x38 {
-            Some(u32_at(value, 0x34, "standard information security id")?)
+            Some(u32_at(value, 0x34)?)
         } else {
             None
         },
         quota_charged: if value.len() >= 0x40 {
-            Some(u64_at(value, 0x38, "standard information quota charged")?)
+            Some(u64_at(value, 0x38)?)
         } else {
             None
         },
         usn: if value.len() >= 0x48 {
-            Some(u64_at(value, 0x40, "standard information USN")? as i64)
+            Some(u64_at(value, 0x40)? as i64)
         } else {
             None
         },
@@ -142,37 +140,32 @@ impl FileNameAttribute {
 pub fn parse_file_name(value: &[u8]) -> Result<FileNameAttribute> {
     if value.len() < 0x42 {
         return Err(ParseError::Truncated {
-            context: "$FILE_NAME",
             offset: 0,
             needed: 0x42,
             available: value.len(),
         });
     }
-    let name_length_chars = *slice(value, 0x40, 1, "$FILE_NAME name length")?
+    let name_length_chars = *slice(value, 0x40, 1)?
         .first()
-        .ok_or(ParseError::InvalidAttributePayload(
-            "missing $FILE_NAME name length",
-        ))?;
-    let namespace_raw = *slice(value, 0x41, 1, "$FILE_NAME namespace")?
+        .ok_or(ParseError::InvalidAttributePayload)?;
+    let namespace_raw = *slice(value, 0x41, 1)?
         .first()
-        .ok_or(ParseError::InvalidAttributePayload(
-            "missing $FILE_NAME namespace",
-        ))?;
+        .ok_or(ParseError::InvalidAttributePayload)?;
     let byte_len = usize::from(name_length_chars)
         .checked_mul(2)
-        .ok_or(ParseError::IntegerOverflow("$FILE_NAME byte length"))?;
-    let name_bytes = slice(value, 0x42, byte_len, "$FILE_NAME UTF-16 name")?;
+        .ok_or(ParseError::IntegerOverflow)?;
+    let name_bytes = slice(value, 0x42, byte_len)?;
     let name_units = utf16_units(name_bytes)?;
     Ok(FileNameAttribute {
-        parent: FileReference::new(u64_at(value, 0x00, "$FILE_NAME parent reference")?),
-        creation_time: i64_at(value, 0x08, "$FILE_NAME creation time")?,
-        modification_time: i64_at(value, 0x10, "$FILE_NAME modification time")?,
-        mft_change_time: i64_at(value, 0x18, "$FILE_NAME MFT change time")?,
-        access_time: i64_at(value, 0x20, "$FILE_NAME access time")?,
-        allocated_size: u64_at(value, 0x28, "$FILE_NAME allocated size")?,
-        real_size: u64_at(value, 0x30, "$FILE_NAME real size")?,
-        flags: u32_at(value, 0x38, "$FILE_NAME flags")?,
-        reparse_or_extended_attributes: u32_at(value, 0x3c, "$FILE_NAME reparse/EA field")?,
+        parent: FileReference::new(u64_at(value, 0x00)?),
+        creation_time: i64_at(value, 0x08)?,
+        modification_time: i64_at(value, 0x10)?,
+        mft_change_time: i64_at(value, 0x18)?,
+        access_time: i64_at(value, 0x20)?,
+        allocated_size: u64_at(value, 0x28)?,
+        real_size: u64_at(value, 0x30)?,
+        flags: u32_at(value, 0x38)?,
+        reparse_or_extended_attributes: u32_at(value, 0x3c)?,
         name_length_chars,
         namespace: FileNameNamespace::from_u8(namespace_raw),
         namespace_raw,
@@ -215,55 +208,46 @@ pub fn parse_attribute_list_entries(value: &[u8]) -> Result<Vec<AttributeListEnt
                 break;
             }
             return Err(ParseError::Truncated {
-                context: "$ATTRIBUTE_LIST entry header",
                 offset: pos,
                 needed: 6,
                 available: remaining,
             });
         }
-        let entry_len = usize::from(u16_at(value, pos + 4, "$ATTRIBUTE_LIST entry length")?);
+        let entry_len = usize::from(u16_at(value, pos + 4)?);
         if entry_len < MIN_ENTRY {
-            return Err(ParseError::InvalidAttributePayload(
-                "$ATTRIBUTE_LIST entry shorter than fixed layout",
-            ));
+            return Err(ParseError::InvalidAttributePayload);
         }
         let entry_end = pos
             .checked_add(entry_len)
-            .ok_or(ParseError::IntegerOverflow("$ATTRIBUTE_LIST entry end"))?;
+            .ok_or(ParseError::IntegerOverflow)?;
         if entry_end > value.len() {
             return Err(ParseError::Truncated {
-                context: "$ATTRIBUTE_LIST entry",
                 offset: pos,
                 needed: entry_len,
                 available: remaining,
             });
         }
-        let entry = slice(value, pos, entry_len, "$ATTRIBUTE_LIST entry bytes")?;
-        let type_code = u32_at(entry, 0, "$ATTRIBUTE_LIST type")?;
-        let name_length_chars = *slice(entry, 6, 1, "$ATTRIBUTE_LIST name length")?
+        let entry = slice(value, pos, entry_len)?;
+        let type_code = u32_at(entry, 0)?;
+        let name_length_chars = *slice(entry, 6, 1)?
             .first()
-            .ok_or(ParseError::InvalidAttributePayload(
-                "missing attribute-list name length",
-            ))?;
-        let name_offset = *slice(entry, 7, 1, "$ATTRIBUTE_LIST name offset")?
+            .ok_or(ParseError::InvalidAttributePayload)?;
+        let name_offset = *slice(entry, 7, 1)?
             .first()
-            .ok_or(ParseError::InvalidAttributePayload(
-                "missing attribute-list name offset",
-            ))?;
+            .ok_or(ParseError::InvalidAttributePayload)?;
         let name_units = if name_length_chars == 0 {
             Vec::new()
         } else {
             let byte_len = usize::from(name_length_chars).checked_mul(2).ok_or(
-                ParseError::IntegerOverflow("$ATTRIBUTE_LIST name byte length"),
+                ParseError::IntegerOverflow,
             )?;
             let name_bytes = slice(
                 entry,
                 usize::from(name_offset),
-                byte_len,
-                "$ATTRIBUTE_LIST name",
+                byte_len
             )
             .map_err(|_| {
-                ParseError::InvalidAttributePayload("$ATTRIBUTE_LIST entry name outside entry")
+                ParseError::InvalidAttributePayload
             })?;
             utf16_units(name_bytes)?
         };
@@ -273,13 +257,12 @@ pub fn parse_attribute_list_entries(value: &[u8]) -> Result<Vec<AttributeListEnt
             entry_length: entry_len as u16,
             name_length_chars,
             name_offset,
-            lowest_vcn: u64_at(entry, 0x08, "$ATTRIBUTE_LIST lowest VCN")?,
+            lowest_vcn: u64_at(entry, 0x08)?,
             base_file_reference: FileReference::new(u64_at(
                 entry,
-                0x10,
-                "$ATTRIBUTE_LIST base file reference",
+                0x10
             )?),
-            instance: u16_at(entry, 0x18, "$ATTRIBUTE_LIST instance")?,
+            instance: u16_at(entry, 0x18)?,
             name: if name_units.is_empty() && name_length_chars == 0 {
                 None
             } else {
@@ -361,28 +344,26 @@ pub struct ReparsePoint<'a> {
 pub fn parse_reparse_point(value: &[u8]) -> Result<ReparsePoint<'_>> {
     if value.len() < 8 {
         return Err(ParseError::Truncated {
-            context: "$REPARSE_POINT fixed header",
             offset: 0,
             needed: 8,
             available: value.len(),
         });
     }
-    let tag = u32_at(value, 0, "reparse tag")?;
-    let data_length = u16_at(value, 4, "reparse data length")?;
-    let reserved = u16_at(value, 6, "reparse reserved field")?;
+    let tag = u32_at(value, 0)?;
+    let data_length = u16_at(value, 4)?;
+    let reserved = u16_at(value, 6)?;
     let data_len = usize::from(data_length);
     let data_end = 8usize
         .checked_add(data_len)
-        .ok_or(ParseError::IntegerOverflow("reparse data end"))?;
+        .ok_or(ParseError::IntegerOverflow)?;
     if data_end > value.len() {
         return Err(ParseError::Truncated {
-            context: "$REPARSE_POINT data",
             offset: 8,
             needed: data_len,
             available: value.len().saturating_sub(8),
         });
     }
-    let data = slice(value, 8, data_len, "reparse data")?;
+    let data = slice(value, 8, data_len)?;
     let target = match tag {
         IO_REPARSE_TAG_MOUNT_POINT => parse_mount_point_target(data).ok(),
         IO_REPARSE_TAG_SYMLINK => parse_symlink_target(data).ok(),
@@ -403,11 +384,9 @@ pub fn parse_mount_point_target(data: &[u8]) -> Result<ReparseTarget> {
 
 pub fn parse_symlink_target(data: &[u8]) -> Result<ReparseTarget> {
     if data.len() < 12 {
-        return Err(ParseError::InvalidReparsePoint(
-            "symlink reparse data shorter than fixed path header",
-        ));
+        return Err(ParseError::InvalidReparsePoint);
     }
-    let flags = u32_at(data, 8, "symlink flags")?;
+    let flags = u32_at(data, 8)?;
     parse_path_target(data, 12, Some(flags), ReparseTargetKind::Symlink)
 }
 
@@ -418,29 +397,27 @@ fn parse_path_target(
     kind: ReparseTargetKind,
 ) -> Result<ReparseTarget> {
     if data.len() < path_buffer_offset {
-        return Err(ParseError::InvalidReparsePoint(
-            "reparse data shorter than path header",
-        ));
+        return Err(ParseError::InvalidReparsePoint);
     }
-    let subst_offset = usize::from(u16_at(data, 0, "substitute name offset")?);
-    let subst_len = usize::from(u16_at(data, 2, "substitute name length")?);
-    let print_offset = usize::from(u16_at(data, 4, "print name offset")?);
-    let print_len = usize::from(u16_at(data, 6, "print name length")?);
+    let subst_offset = usize::from(u16_at(data, 0)?);
+    let subst_len = usize::from(u16_at(data, 2)?);
+    let print_offset = usize::from(u16_at(data, 4)?);
+    let print_len = usize::from(u16_at(data, 6)?);
 
     let subst_start = path_buffer_offset
         .checked_add(subst_offset)
-        .ok_or(ParseError::IntegerOverflow("substitute name start"))?;
+        .ok_or(ParseError::IntegerOverflow)?;
     let print_start = path_buffer_offset
         .checked_add(print_offset)
-        .ok_or(ParseError::IntegerOverflow("print name start"))?;
-    let subst_bytes = slice(data, subst_start, subst_len, "substitute name UTF-16")
-        .map_err(|_| ParseError::InvalidReparsePoint("substitute name outside reparse data"))?;
-    let print_bytes = slice(data, print_start, print_len, "print name UTF-16")
-        .map_err(|_| ParseError::InvalidReparsePoint("print name outside reparse data"))?;
+        .ok_or(ParseError::IntegerOverflow)?;
+    let subst_bytes = slice(data, subst_start, subst_len)
+        .map_err(|_| ParseError::InvalidReparsePoint)?;
+    let print_bytes = slice(data, print_start, print_len)
+        .map_err(|_| ParseError::InvalidReparsePoint)?;
     let substitute_name_units = utf16_units(subst_bytes)
-        .map_err(|_| ParseError::InvalidReparsePoint("odd-length substitute name"))?;
+        .map_err(|_| ParseError::InvalidReparsePoint)?;
     let print_name_units = utf16_units(print_bytes)
-        .map_err(|_| ParseError::InvalidReparsePoint("odd-length print name"))?;
+        .map_err(|_| ParseError::InvalidReparsePoint)?;
     let substitute_name = trim_trailing_nul_units(&substitute_name_units);
     let print_name = trim_trailing_nul_units(&print_name_units);
     Ok(ReparseTarget {
@@ -468,9 +445,7 @@ impl<'a> Attribute<'a> {
         }
         let value = self
             .resident_value()
-            .ok_or(ParseError::InvalidAttributePayload(
-                "$STANDARD_INFORMATION is unexpectedly non-resident",
-            ))?;
+            .ok_or(ParseError::InvalidAttributePayload)?;
         parse_standard_information(value).map(Some)
     }
 
@@ -480,9 +455,7 @@ impl<'a> Attribute<'a> {
         }
         let value = self
             .resident_value()
-            .ok_or(ParseError::InvalidAttributePayload(
-                "$FILE_NAME is unexpectedly non-resident",
-            ))?;
+            .ok_or(ParseError::InvalidAttributePayload)?;
         parse_file_name(value).map(Some)
     }
 
@@ -532,9 +505,7 @@ impl<'a> Attribute<'a> {
         }
         let value = self
             .resident_value()
-            .ok_or(ParseError::InvalidAttributePayload(
-                "$REPARSE_POINT is unexpectedly non-resident",
-            ))?;
+            .ok_or(ParseError::InvalidAttributePayload)?;
         parse_reparse_point(value).map(Some)
     }
 }

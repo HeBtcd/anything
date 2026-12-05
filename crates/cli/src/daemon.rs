@@ -145,7 +145,6 @@ pub fn run(volspec: &str) -> Result<()> {
     let state = serde_json::json!({
         "port": port,
         "token": token,
-        "volume": volspec,
         "pid": std::process::id(),
     });
     let sf = state_file(volspec)?;
@@ -178,7 +177,7 @@ fn serve_conn(stream: TcpStream, shared: Arc<Shared>) -> Result<()> {
 fn handle_request(line: &str, shared: &Arc<Shared>) -> String {
     let req: serde_json::Value = match serde_json::from_str(line) {
         Ok(v) => v,
-        Err(e) => return err_json_with("bad_json", serde_json::json!({"line": e.line(), "column": e.column()})),
+        Err(e) => return err_json_with("bad_json", serde_json::json!({"column": e.column()})),
     };
     if req.get("token").and_then(|t| t.as_str()) != Some(shared.token.as_str()) {
         return err_json("unauthorized");
@@ -214,7 +213,6 @@ fn handle_request(line: &str, shared: &Arc<Shared>) -> String {
             serde_json::json!({
                 "ok": true,
                 "total_matches": total,
-                "returned": paths.len(),
                 "hits": paths,
                 "watermark": { "journal_id": shared.journal_id, "usn": usn },
                 "health": health,
@@ -252,7 +250,7 @@ fn handle_since(req: &serde_json::Value, shared: &Arc<Shared>) -> String {
         Ok(b) => b,
         Err(e) => {
             if is_journal_wrap(&e) {
-                return err_json_with("journal_wrapped", serde_json::json!({"recovery": "checkpoint"}));
+                return err_json("journal_wrapped");
             }
             return err_json_with("journal_read", os_error_fields(&e));
         }
@@ -266,7 +264,7 @@ fn handle_since(req: &serde_json::Value, shared: &Arc<Shared>) -> String {
             Ok(b) => b,
             Err(e) => {
                 if is_journal_wrap(&e) {
-                    return err_json_with("journal_wrapped", serde_json::json!({"recovery": "checkpoint"}));
+                    return err_json("journal_wrapped");
                 }
                 return err_json_with("journal_read", os_error_fields(&e));
             }
@@ -320,9 +318,6 @@ fn handle_since(req: &serde_json::Value, shared: &Arc<Shared>) -> String {
                 anything_core::merge::SemanticChange::Renamed { from, to } => {
                     ("renamed", serde_json::json!({"from": from, "to": to}))
                 }
-                anything_core::merge::SemanticChange::Replaced { path_hint } => {
-                    ("replaced", serde_json::json!({"path": path_hint}))
-                }
             };
             let mut v = serde_json::json!({
                 "kind": kind,
@@ -352,7 +347,6 @@ fn handle_since(req: &serde_json::Value, shared: &Arc<Shared>) -> String {
         "ok": true,
         "raw_events": raw.len(),
         "semantic_events": merged.len(),
-        "returned": events.len(),
         "truncated": truncated,
         "events": events,
         "watermark": { "journal_id": jid, "usn": watermark_usn },

@@ -93,8 +93,7 @@ impl ReadUsnOptions {
         if let Some((min, max)) = self.major_version_range {
             if min > max {
                 return Err(Error::invalid_input(
-                    operation,
-                    "minimum USN major version exceeds maximum",
+                    operation
                 ));
             }
         }
@@ -136,15 +135,13 @@ impl EnumUsnOptions {
         validate_buffer_size(self.buffer_size, operation)?;
         if self.low_usn > self.high_usn {
             return Err(Error::invalid_input(
-                operation,
-                "low USN boundary exceeds high USN boundary",
+                operation
             ));
         }
         if let Some((min, max)) = self.major_version_range {
             if min > max {
                 return Err(Error::invalid_input(
-                    operation,
-                    "minimum USN major version exceeds maximum",
+                    operation
                 ));
             }
         }
@@ -155,8 +152,7 @@ impl EnumUsnOptions {
 fn validate_buffer_size(size: usize, operation: &'static str) -> Result<()> {
     if size < 8 {
         return Err(Error::invalid_input(
-            operation,
-            "output buffer must at least contain the 8-byte continuation token",
+            operation
         ));
     }
     if size > u32::MAX as usize {
@@ -392,11 +388,7 @@ where
             let valid_end = valid_records_end(payload);
             if valid_end < payload.len() && !self.tail_reported {
                 let operation = batch.operation();
-                let trailing = payload.len() - valid_end;
-                let error = Error::malformed(
-                    operation,
-                    format!("{trailing} unframed trailing byte(s) after complete USN records"),
-                );
+                let error = Error::malformed(operation);
                 self.tail_reported = true;
                 self.current_batch = None;
                 return Some(Err(error));
@@ -434,18 +426,18 @@ impl UsnJournal {
         }
 
         let required_u64 = |offset| {
-            read_u64_le(&output, offset).ok_or_else(|| Error::malformed(OP, "missing u64 field"))
+            read_u64_le(&output, offset).ok_or_else(|| Error::malformed(OP))
         };
         let required_i64 = |offset| {
-            read_i64_le(&output, offset).ok_or_else(|| Error::malformed(OP, "missing i64 field"))
+            read_i64_le(&output, offset).ok_or_else(|| Error::malformed(OP))
         };
 
         let versions = if outcome.bytes_returned >= 60 {
             Some((
                 read_u16_le(&output, 56)
-                    .ok_or_else(|| Error::malformed(OP, "missing minimum record version"))?,
+                    .ok_or_else(|| Error::malformed(OP))?,
                 read_u16_le(&output, 58)
-                    .ok_or_else(|| Error::malformed(OP, "missing maximum record version"))?,
+                    .ok_or_else(|| Error::malformed(OP))?,
             ))
         } else {
             None
@@ -464,7 +456,7 @@ impl UsnJournal {
             flags: if outcome.bytes_returned >= 64 {
                 Some(
                     read_u32_le(&output, 60)
-                        .ok_or_else(|| Error::malformed(OP, "missing flags field"))?,
+                        .ok_or_else(|| Error::malformed(OP))?,
                 )
             } else {
                 None
@@ -638,14 +630,13 @@ fn parse_batch(
     }
     if bytes_returned > output.len() {
         return Err(Error::malformed(
-            operation,
-            "DeviceIoControl reported more bytes than the output buffer capacity",
+            operation
         ));
     }
 
     output.truncate(bytes_returned);
     let continuation_raw = read_u64_le(&output, 0)
-        .ok_or_else(|| Error::malformed(operation, "missing continuation token"))?;
+        .ok_or_else(|| Error::malformed(operation))?;
     Ok(UsnBatch {
         raw_output: output,
         continuation_raw,

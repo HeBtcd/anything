@@ -74,21 +74,20 @@ fn daemon_error(vol: &str, phase: &str) -> String {
         .and_then(|v| v.get("pid").and_then(|p| p.as_u64()))
         .map(|p| p as u32);
     let alive = pid.map(pid_alive).unwrap_or(false);
-    let (status, bootstrapped) = if alive {
-        ("daemon_starting", false)
+    let status = if alive {
+        "daemon_starting"
     } else {
         let via = try_bootstrap(vol);
         if via == "none" {
-            ("daemon_unavailable", false)
+            "daemon_unavailable"
         } else {
-            ("daemon_bootstrapped", true)
+            "daemon_bootstrapped"
         }
     };
     json!({
         "error": status,
         "volume": vol,
         "phase": phase,
-        "bootstrapped": bootstrapped,
     })
     .to_string()
 }
@@ -229,7 +228,7 @@ fn main() {
         let response = match parse_line(&line) {
             Incoming::Request { id, method, params } => Some(handle_request(&id, &method, &params)),
             Incoming::Notification { .. } | Incoming::Response { .. } => None,
-            Incoming::Garbage(_) => Some(error_frame(&Value::Null, -32700, "parse error")),
+            Incoming::Garbage => Some(error_frame(&Value::Null, -32700, "parse error")),
         };
         if let Some(response) = response {
             if writeln!(stdout, "{}", response).is_err() {

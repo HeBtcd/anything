@@ -6,7 +6,6 @@ pub enum SemanticChange {
     Modified { path_hint: String },
     Deleted { path_hint: String },
     Renamed { from: String, to: String },
-    Replaced { path_hint: String },
 }
 
 #[derive(Clone, Debug)]
@@ -28,7 +27,6 @@ pub struct RawEvent {
 
 struct Acc {
     frn: u64,
-    seq_key: u64,
     created: bool,
     modified: bool,
     deleted: bool,
@@ -58,7 +56,6 @@ pub fn merge_events(events: &[RawEvent]) -> Vec<SemanticEvent> {
             order.push(key);
             Acc {
                 frn: e.frn,
-                seq_key: key,
                 created: false,
                 modified: false,
                 deleted: false,
@@ -154,7 +151,6 @@ pub fn merge_events(events: &[RawEvent]) -> Vec<SemanticEvent> {
         } else {
             change
         };
-        let _ = acc.seq_key;
         out.push(SemanticEvent {
             change,
             frn: acc.frn,

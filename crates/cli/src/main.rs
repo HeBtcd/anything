@@ -401,8 +401,7 @@ fn main() -> Result<()> {
             if json {
                 let out = serde_json::json!({
                     "watermark": scan.outcome.watermark.to_string(),
-                    "health": "ready",
-                    "query_us": query_el.as_micros(),
+                                "query_us": query_el.as_micros(),
                     "total_matches": total,
                     "returned": folded.lines.len(),
                     "header_only": folded.header_only,

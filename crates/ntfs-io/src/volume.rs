@@ -87,10 +87,7 @@ impl Volume {
             return Ok(0);
         }
         if offset > i64::MAX as u64 {
-            return Err(Error::invalid_input(
-                "SetFilePointerEx",
-                "offset does not fit in the signed LARGE_INTEGER API",
-            ));
+            return Err(Error::invalid_input("SetFilePointerEx"));
         }
 
         let _guard = self.position_lock.lock().map_err(|_| Error::LockPoisoned)?;
@@ -194,13 +191,13 @@ pub fn query_ntfs_volume_data(volume: &Volume) -> Result<NtfsVolumeData> {
     }
 
     let get_u64 = |offset| {
-        read_u64_le(&output, offset).ok_or_else(|| Error::malformed(OP, "missing u64 field"))
+        read_u64_le(&output, offset).ok_or_else(|| Error::malformed(OP))
     };
     let get_i64 = |offset| {
-        read_i64_le(&output, offset).ok_or_else(|| Error::malformed(OP, "missing i64 field"))
+        read_i64_le(&output, offset).ok_or_else(|| Error::malformed(OP))
     };
     let get_u32 = |offset| {
-        read_u32_le(&output, offset).ok_or_else(|| Error::malformed(OP, "missing u32 field"))
+        read_u32_le(&output, offset).ok_or_else(|| Error::malformed(OP))
     };
 
     Ok(NtfsVolumeData {
@@ -235,15 +232,14 @@ pub fn fsctl_get_ntfs_file_record_detailed(volume: &Volume, frn: u64) -> Result<
     let record_len = geometry.bytes_per_file_record_segment as usize;
     if record_len == 0 {
         return Err(Error::malformed(
-            OP,
-            "FSCTL_GET_NTFS_VOLUME_DATA returned a zero file-record size",
+            OP
         ));
     }
 
     let allocation = header_sizeof
         .checked_add(record_len)
         .and_then(|value| value.checked_sub(1))
-        .ok_or_else(|| Error::invalid_input(OP, "file-record output size overflow"))?;
+        .ok_or_else(|| Error::invalid_input(OP))?;
     let mut output = vec![0u8; allocation];
     let input = NtfsFileRecordInputBuffer {
         file_reference_number: frn as i64,
@@ -268,22 +264,21 @@ pub fn fsctl_get_ntfs_file_record_detailed(volume: &Volume, frn: u64) -> Result<
     }
     if outcome.bytes_returned > output.len() {
         return Err(Error::malformed(
-            OP,
-            "DeviceIoControl reported more bytes than the output buffer capacity",
+            OP
         ));
     }
 
     let output_frn = read_u64_le(&output, 0)
-        .ok_or_else(|| Error::malformed(OP, "missing output file reference number"))?;
+        .ok_or_else(|| Error::malformed(OP))?;
     let actual_len = read_u32_le(&output, 8)
-        .ok_or_else(|| Error::malformed(OP, "missing output file-record length"))?
+        .ok_or_else(|| Error::malformed(OP))?
         as usize;
     if actual_len == 0 {
-        return Err(Error::malformed(OP, "zero output file-record length"));
+        return Err(Error::malformed(OP));
     }
     let end = data_offset
         .checked_add(actual_len)
-        .ok_or_else(|| Error::malformed(OP, "file-record length overflow"))?;
+        .ok_or_else(|| Error::malformed(OP))?;
     if outcome.bytes_returned < end {
         return Err(Error::TruncatedOutput {
             operation: OP,

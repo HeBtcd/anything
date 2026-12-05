@@ -1,78 +1,70 @@
-use thiserror::Error;
-
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[error("{operation} failed with OS error {code}: {message}")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OsError {
     pub operation: &'static str,
     pub code: u32,
-    pub message: String,
 }
 
 impl OsError {
     pub(crate) fn new(operation: &'static str, code: u32) -> Self {
-        let message = std::io::Error::from_raw_os_error(code as i32).to_string();
-        Self {
-            operation,
-            code,
-            message,
-        }
+        Self { operation, code }
     }
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum Error {
-    #[error(transparent)]
-    Os(#[from] OsError),
+    Os(OsError),
 
-    #[error("invalid volume path or drive letter: {0:?}")]
     InvalidVolumePath(String),
 
-    #[error("invalid volume GUID: {0:?}")]
     InvalidGuid(String),
 
-    #[error("invalid input for {operation}: {detail}")]
-    InvalidInput {
-        operation: &'static str,
-        detail: String,
-    },
+    InvalidInput { operation: &'static str },
 
-    #[error("buffer for {operation} is too large for the Win32 API: {len} bytes")]
     BufferTooLarge { operation: &'static str, len: usize },
 
-    #[error("{operation} returned {returned} bytes, but at least {expected_at_least} bytes are required")]
     TruncatedOutput {
         operation: &'static str,
         expected_at_least: usize,
         returned: usize,
     },
 
-    #[error("{operation} returned malformed output: {detail}")]
-    MalformedOutput {
-        operation: &'static str,
-        detail: String,
-    },
+    MalformedOutput { operation: &'static str },
 
-    #[error("{operation} did not advance its continuation token")]
     NoProgress { operation: &'static str },
 
-    #[error("the positional-read mutex is poisoned")]
     LockPoisoned,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
-    pub(crate) fn invalid_input(operation: &'static str, detail: impl Into<String>) -> Self {
-        Self::InvalidInput {
-            operation,
-            detail: detail.into(),
-        }
+    pub(crate) fn invalid_input(operation: &'static str) -> Self {
+        Self::InvalidInput { operation }
     }
 
-    pub(crate) fn malformed(operation: &'static str, detail: impl Into<String>) -> Self {
-        Self::MalformedOutput {
-            operation,
-            detail: detail.into(),
-        }
+    pub(crate) fn malformed(operation: &'static str) -> Self {
+        Self::MalformedOutput { operation }
     }
 }
+
+impl std::fmt::Display for OsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self)
+    }
+}
+
+impl std::error::Error for OsError {}
+
+impl From<OsError> for Error {
+    fn from(e: OsError) -> Self {
+        Error::Os(e)
+    }
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self)
+    }
+}
+
+impl std::error::Error for Error {}

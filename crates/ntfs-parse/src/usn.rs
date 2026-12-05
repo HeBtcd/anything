@@ -235,7 +235,6 @@ impl<'a> Iterator for UsnRecordIter<'a> {
         if remaining < 8 {
             self.done = true;
             return Some(Err(ParseError::Truncated {
-                context: "USN record common header",
                 offset: self.offset,
                 needed: 8,
                 available: remaining,
@@ -243,7 +242,7 @@ impl<'a> Iterator for UsnRecordIter<'a> {
         }
 
         let offset = self.offset;
-        let record_length = match u32_at(self.input, offset, "USN record length") {
+        let record_length = match u32_at(self.input, offset) {
             Ok(v) => v,
             Err(e) => {
                 self.done = true;
@@ -254,7 +253,6 @@ impl<'a> Iterator for UsnRecordIter<'a> {
             self.done = true;
             return Some(Err(ParseError::InvalidUsnRecord {
                 offset,
-                reason: "zero record length in non-zero padding",
             }));
         }
         let record_len = match usize::try_from(record_length) {
@@ -263,7 +261,6 @@ impl<'a> Iterator for UsnRecordIter<'a> {
                 self.done = true;
                 return Some(Err(ParseError::InvalidUsnRecord {
                     offset,
-                    reason: "record length does not fit usize",
                 }));
             }
         };
@@ -271,27 +268,24 @@ impl<'a> Iterator for UsnRecordIter<'a> {
             self.done = true;
             return Some(Err(ParseError::InvalidUsnRecord {
                 offset,
-                reason: "record length smaller than common header",
             }));
         }
         if !record_len.is_multiple_of(8) {
             self.done = true;
             return Some(Err(ParseError::InvalidUsnRecord {
                 offset,
-                reason: "record length is not eight-byte aligned",
             }));
         }
         if record_len > remaining {
             self.done = true;
             return Some(Err(ParseError::Truncated {
-                context: "USN record",
                 offset,
                 needed: record_len,
                 available: remaining,
             }));
         }
 
-        let raw = match slice(self.input, offset, record_len, "USN record bytes") {
+        let raw = match slice(self.input, offset, record_len) {
             Ok(v) => v,
             Err(e) => {
                 self.done = true;
@@ -331,20 +325,20 @@ impl<'a> UsnRecordIter<'a> {
     fn advance_after_record(&mut self, record_len: usize) {
         let padded_len = record_len.checked_add(7).map(|n| n & !7usize);
         let Some(padded_len) = padded_len else {
-            self.pending_error = Some(ParseError::IntegerOverflow("USN aligned record length"));
+            self.pending_error = Some(ParseError::IntegerOverflow);
             return;
         };
         let record_end = match self.offset.checked_add(record_len) {
             Some(v) => v,
             None => {
-                self.pending_error = Some(ParseError::IntegerOverflow("USN record end"));
+                self.pending_error = Some(ParseError::IntegerOverflow);
                 return;
             }
         };
         let padded_end = match self.offset.checked_add(padded_len) {
             Some(v) => v,
             None => {
-                self.pending_error = Some(ParseError::IntegerOverflow("USN padding end"));
+                self.pending_error = Some(ParseError::IntegerOverflow);
                 return;
             }
         };
@@ -354,7 +348,6 @@ impl<'a> UsnRecordIter<'a> {
                 if padding.iter().any(|byte| *byte != 0) {
                     self.pending_error = Some(ParseError::InvalidUsnRecord {
                         offset: record_end,
-                        reason: "non-zero bytes in inter-record alignment padding",
                     });
                 }
             }
@@ -382,7 +375,7 @@ pub struct UsnReadOutput<'a> {
 }
 
 pub fn parse_read_output(input: &[u8]) -> Result<UsnReadOutput<'_>> {
-    let next_usn = i64_at(input, 0, "USN read output next USN")?;
+    let next_usn = i64_at(input, 0)?;
     Ok(UsnReadOutput {
         next_usn,
         records: UsnRecordIter::with_offset(input, 8),
@@ -396,10 +389,10 @@ fn plausible_record_at(input: &[u8], offset: usize) -> bool {
     if bytes.len() < 8 {
         return false;
     }
-    let Ok(record_len) = u32_at(bytes, 0, "candidate USN length") else {
+    let Ok(record_len) = u32_at(bytes, 0) else {
         return false;
     };
-    let Ok(major) = u16_at(bytes, 4, "candidate USN major version") else {
+    let Ok(major) = u16_at(bytes, 4) else {
         return false;
     };
     let minimum = match major {
@@ -412,9 +405,9 @@ fn plausible_record_at(input: &[u8], offset: usize) -> bool {
 }
 
 fn parse_record<'a>(raw: &'a [u8], absolute_offset: usize) -> Result<Record<'a>> {
-    let record_length = u32_at(raw, 0, "USN record length")?;
-    let major_version = u16_at(raw, 4, "USN major version")?;
-    let minor_version = u16_at(raw, 6, "USN minor version")?;
+    let record_length = u32_at(raw, 0)?;
+    let major_version = u16_at(raw, 4)?;
+    let minor_version = u16_at(raw, 6)?;
     match major_version {
         2 => parse_v2(
             raw,
@@ -456,11 +449,10 @@ fn parse_v2<'a>(
     if raw.len() < 0x3c {
         return Err(ParseError::InvalidUsnRecord {
             offset: absolute_offset,
-            reason: "V2 record shorter than fixed header",
         });
     }
-    let file_name_length = u16_at(raw, 0x38, "USN V2 filename length")?;
-    let file_name_offset = u16_at(raw, 0x3a, "USN V2 filename offset")?;
+    let file_name_length = u16_at(raw, 0x38)?;
+    let file_name_offset = u16_at(raw, 0x3a)?;
     let file_name_units = parse_name(
         raw,
         usize::from(file_name_offset),
@@ -474,7 +466,7 @@ fn parse_v2<'a>(
         } else {
             usize::from(file_name_offset)
                 .checked_add(usize::from(file_name_length))
-                .ok_or(ParseError::IntegerOverflow("USN V2 filename end"))?
+                .ok_or(ParseError::IntegerOverflow)?
         };
         validate_zero_tail(raw, name_end, absolute_offset)?;
     }
@@ -482,14 +474,14 @@ fn parse_v2<'a>(
         record_length,
         major_version,
         minor_version,
-        file_reference_number: u64_at(raw, 0x08, "USN V2 file reference")?,
-        parent_file_reference_number: u64_at(raw, 0x10, "USN V2 parent file reference")?,
-        usn: i64_at(raw, 0x18, "USN V2 USN")?,
-        timestamp: i64_at(raw, 0x20, "USN V2 timestamp")?,
-        reason: u32_at(raw, 0x28, "USN V2 reason")?,
-        source_info: u32_at(raw, 0x2c, "USN V2 source info")?,
-        security_id: u32_at(raw, 0x30, "USN V2 security id")?,
-        file_attributes: u32_at(raw, 0x34, "USN V2 file attributes")?,
+        file_reference_number: u64_at(raw, 0x08)?,
+        parent_file_reference_number: u64_at(raw, 0x10)?,
+        usn: i64_at(raw, 0x18)?,
+        timestamp: i64_at(raw, 0x20)?,
+        reason: u32_at(raw, 0x28)?,
+        source_info: u32_at(raw, 0x2c)?,
+        security_id: u32_at(raw, 0x30)?,
+        file_attributes: u32_at(raw, 0x34)?,
         file_name_length,
         file_name_offset,
         file_name: lossy_utf16(&file_name_units),
@@ -508,11 +500,10 @@ fn parse_v3<'a>(
     if raw.len() < 0x4c {
         return Err(ParseError::InvalidUsnRecord {
             offset: absolute_offset,
-            reason: "V3 record shorter than fixed header",
         });
     }
-    let file_name_length = u16_at(raw, 0x48, "USN V3 filename length")?;
-    let file_name_offset = u16_at(raw, 0x4a, "USN V3 filename offset")?;
+    let file_name_length = u16_at(raw, 0x48)?;
+    let file_name_offset = u16_at(raw, 0x4a)?;
     let file_name_units = parse_name(
         raw,
         usize::from(file_name_offset),
@@ -526,7 +517,7 @@ fn parse_v3<'a>(
         } else {
             usize::from(file_name_offset)
                 .checked_add(usize::from(file_name_length))
-                .ok_or(ParseError::IntegerOverflow("USN V3 filename end"))?
+                .ok_or(ParseError::IntegerOverflow)?
         };
         validate_zero_tail(raw, name_end, absolute_offset)?;
     }
@@ -534,14 +525,14 @@ fn parse_v3<'a>(
         record_length,
         major_version,
         minor_version,
-        file_reference_number: file_id128_at(raw, 0x08, "USN V3 file id")?,
-        parent_file_reference_number: file_id128_at(raw, 0x18, "USN V3 parent file id")?,
-        usn: i64_at(raw, 0x28, "USN V3 USN")?,
-        timestamp: i64_at(raw, 0x30, "USN V3 timestamp")?,
-        reason: u32_at(raw, 0x38, "USN V3 reason")?,
-        source_info: u32_at(raw, 0x3c, "USN V3 source info")?,
-        security_id: u32_at(raw, 0x40, "USN V3 security id")?,
-        file_attributes: u32_at(raw, 0x44, "USN V3 file attributes")?,
+        file_reference_number: file_id128_at(raw, 0x08)?,
+        parent_file_reference_number: file_id128_at(raw, 0x18)?,
+        usn: i64_at(raw, 0x28)?,
+        timestamp: i64_at(raw, 0x30)?,
+        reason: u32_at(raw, 0x38)?,
+        source_info: u32_at(raw, 0x3c)?,
+        security_id: u32_at(raw, 0x40)?,
+        file_attributes: u32_at(raw, 0x44)?,
         file_name_length,
         file_name_offset,
         file_name: lossy_utf16(&file_name_units),
@@ -560,12 +551,11 @@ fn parse_v4<'a>(
     if raw.len() < 0x40 {
         return Err(ParseError::InvalidUsnRecord {
             offset: absolute_offset,
-            reason: "V4 record shorter than fixed header",
         });
     }
-    let remaining_extents = u32_at(raw, 0x38, "USN V4 remaining extents")?;
-    let number_of_extents = u16_at(raw, 0x3c, "USN V4 number of extents")?;
-    let extent_size = u16_at(raw, 0x3e, "USN V4 extent size")?;
+    let remaining_extents = u32_at(raw, 0x38)?;
+    let number_of_extents = u16_at(raw, 0x3c)?;
+    let extent_size = u16_at(raw, 0x3e)?;
     let count = usize::from(number_of_extents);
     let stride = usize::from(extent_size);
     let mut extents = Vec::with_capacity(count);
@@ -574,19 +564,17 @@ fn parse_v4<'a>(
         if stride < 16 {
             return Err(ParseError::InvalidUsnRecord {
                 offset: absolute_offset,
-                reason: "V4 extent size smaller than USN_RECORD_EXTENT",
             });
         }
         let total = count
             .checked_mul(stride)
-            .ok_or(ParseError::IntegerOverflow("USN V4 extents byte length"))?;
+            .ok_or(ParseError::IntegerOverflow)?;
         let end = 0x40usize
             .checked_add(total)
-            .ok_or(ParseError::IntegerOverflow("USN V4 extents end"))?;
+            .ok_or(ParseError::IntegerOverflow)?;
         if end > raw.len() {
             return Err(ParseError::InvalidUsnRecord {
                 offset: absolute_offset,
-                reason: "V4 extents extend beyond record length",
             });
         }
         extents_end = end;
@@ -595,14 +583,12 @@ fn parse_v4<'a>(
                 .checked_add(
                     index
                         .checked_mul(stride)
-                        .ok_or(ParseError::IntegerOverflow(
-                            "USN V4 extent offset multiplication",
-                        ))?,
+                        .ok_or(ParseError::IntegerOverflow)?,
                 )
-                .ok_or(ParseError::IntegerOverflow("USN V4 extent offset"))?;
+                .ok_or(ParseError::IntegerOverflow)?;
             extents.push(UsnRecordExtent {
-                offset: i64_at(raw, extent_offset, "USN V4 extent offset")?,
-                length: i64_at(raw, extent_offset + 8, "USN V4 extent length")?,
+                offset: i64_at(raw, extent_offset)?,
+                length: i64_at(raw, extent_offset + 8)?,
             });
         }
     }
@@ -615,11 +601,11 @@ fn parse_v4<'a>(
         record_length,
         major_version,
         minor_version,
-        file_reference_number: file_id128_at(raw, 0x08, "USN V4 file id")?,
-        parent_file_reference_number: file_id128_at(raw, 0x18, "USN V4 parent file id")?,
-        usn: i64_at(raw, 0x28, "USN V4 USN")?,
-        reason: u32_at(raw, 0x30, "USN V4 reason")?,
-        source_info: u32_at(raw, 0x34, "USN V4 source info")?,
+        file_reference_number: file_id128_at(raw, 0x08)?,
+        parent_file_reference_number: file_id128_at(raw, 0x18)?,
+        usn: i64_at(raw, 0x28)?,
+        reason: u32_at(raw, 0x30)?,
+        source_info: u32_at(raw, 0x34)?,
         remaining_extents,
         number_of_extents,
         extent_size,
@@ -628,8 +614,8 @@ fn parse_v4<'a>(
     }))
 }
 
-fn file_id128_at(data: &[u8], offset: usize, context: &'static str) -> Result<FileId128> {
-    let bytes = slice(data, offset, 16, context)?;
+fn file_id128_at(data: &[u8], offset: usize) -> Result<FileId128> {
+    let bytes = slice(data, offset, 16)?;
     let mut raw = [0u8; 16];
     raw.copy_from_slice(bytes);
     Ok(FileId128 { raw })
@@ -639,7 +625,6 @@ fn validate_zero_tail(raw: &[u8], start: usize, absolute_offset: usize) -> Resul
     if start > raw.len() {
         return Err(ParseError::InvalidUsnRecord {
             offset: absolute_offset,
-            reason: "variable payload extends beyond record length",
         });
     }
     if raw
@@ -648,7 +633,6 @@ fn validate_zero_tail(raw: &[u8], start: usize, absolute_offset: usize) -> Resul
     {
         return Err(ParseError::InvalidUsnRecord {
             offset: absolute_offset,
-            reason: "non-zero bytes in record tail padding",
         });
     }
     Ok(())
@@ -667,16 +651,13 @@ fn parse_name(
     if offset < fixed_header_end {
         return Err(ParseError::InvalidUsnRecord {
             offset: absolute_offset,
-            reason: "filename overlaps fixed record header",
         });
     }
     let bytes =
-        slice(raw, offset, byte_len, "USN filename").map_err(|_| ParseError::InvalidUsnRecord {
+        slice(raw, offset, byte_len).map_err(|_| ParseError::InvalidUsnRecord {
             offset: absolute_offset,
-            reason: "filename extends beyond record length",
         })?;
     utf16_units(bytes).map_err(|_| ParseError::InvalidUsnRecord {
         offset: absolute_offset,
-        reason: "filename byte length is odd",
     })
 }

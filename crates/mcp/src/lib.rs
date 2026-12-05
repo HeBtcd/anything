@@ -16,13 +16,13 @@ pub enum Incoming {
     Response {
         id: Value,
     },
-    Garbage(String),
+    Garbage,
 }
 
 pub fn parse_line(line: &str) -> Incoming {
     let v: Value = match serde_json::from_str(line) {
         Ok(v) => v,
-        Err(_) => return Incoming::Garbage(line.to_string()),
+        Err(_) => return Incoming::Garbage,
     };
     let id = v.get("id").cloned();
     let method = v.get("method").and_then(|m| m.as_str());
@@ -38,7 +38,7 @@ pub fn parse_line(line: &str) -> Incoming {
             params,
         },
         (Some(id), None) => Incoming::Response { id },
-        _ => Incoming::Garbage(line.to_string()),
+        _ => Incoming::Garbage,
     }
 }
 

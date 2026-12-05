@@ -303,7 +303,7 @@ impl Interner {
                         }));
                     }
                     for handle in handles {
-                        partials.push(handle.join().expect("posting verify thread panicked"));
+                        partials.push(handle.join().unwrap());
                     }
                 });
                 for part in &partials {
@@ -343,7 +343,7 @@ impl Interner {
                 );
             }
             for h in handles {
-                partials.push(h.join().expect("interner scan thread panicked"));
+                partials.push(h.join().unwrap());
             }
         });
         let mut bits = vec![0u64; words];

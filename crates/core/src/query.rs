@@ -286,7 +286,7 @@ impl Index {
                     handles.push(s.spawn(move || scan(&input[start..end])));
                 }
                 for h in handles {
-                    results.push(h.join().expect("scan thread panicked"));
+                    results.push(h.join().unwrap());
                 }
             });
             let mut total = 0usize;

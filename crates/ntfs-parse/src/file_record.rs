@@ -73,14 +73,13 @@ impl FileRecord {
         const FILE_HEADER_MIN: usize = 0x30;
         if input.len() < FILE_HEADER_MIN {
             return Err(ParseError::Truncated {
-                context: "FILE record header",
                 offset: 0,
                 needed: FILE_HEADER_MIN,
                 available: input.len(),
             });
         }
 
-        let magic_bytes = slice(input, 0, 4, "FILE record magic")?;
+        let magic_bytes = slice(input, 0, 4)?;
         let magic_array = [
             magic_bytes[0],
             magic_bytes[1],
@@ -93,81 +92,68 @@ impl FileRecord {
             _ => return Err(ParseError::InvalidFileRecordMagic(magic_array)),
         };
 
-        let usa_offset = u16_at(input, 0x04, "USA offset")?;
-        let usa_count = u16_at(input, 0x06, "USA count")?;
+        let usa_offset = u16_at(input, 0x04)?;
+        let usa_count = u16_at(input, 0x06)?;
         if usa_count < 2 {
-            return Err(ParseError::InvalidUsa(
-                "USA count must include sequence plus one sector",
-            ));
+            return Err(ParseError::InvalidUsa);
         }
         let protected_sectors = usize::from(usa_count - 1);
 
-        let logfile_sequence_number = u64_at(input, 0x08, "logfile sequence number")?;
-        let sequence_number = u16_at(input, 0x10, "file record sequence number")?;
-        let hard_link_count = u16_at(input, 0x12, "hard link count")?;
-        let first_attribute_offset = u16_at(input, 0x14, "first attribute offset")?;
-        let flags = u16_at(input, 0x16, "file record flags")?;
-        let used_size = u32_at(input, 0x18, "file record used size")?;
-        let allocated_size = u32_at(input, 0x1c, "file record allocated size")?;
-        let base_raw = u64_at(input, 0x20, "base file record reference")?;
-        let next_attribute_instance = u16_at(input, 0x28, "next attribute instance")?;
-        let record_number = u32_at(input, 0x2c, "file record number").ok();
+        let logfile_sequence_number = u64_at(input, 0x08)?;
+        let sequence_number = u16_at(input, 0x10)?;
+        let hard_link_count = u16_at(input, 0x12)?;
+        let first_attribute_offset = u16_at(input, 0x14)?;
+        let flags = u16_at(input, 0x16)?;
+        let used_size = u32_at(input, 0x18)?;
+        let allocated_size = u32_at(input, 0x1c)?;
+        let base_raw = u64_at(input, 0x20)?;
+        let next_attribute_instance = u16_at(input, 0x28)?;
+        let record_number = u32_at(input, 0x2c).ok();
 
         let record_len = protected_sectors
             .checked_mul(UPDATE_SEQUENCE_STRIDE)
-            .ok_or(ParseError::IntegerOverflow("protected FILE record length"))?;
+            .ok_or(ParseError::IntegerOverflow)?;
         if record_len < FILE_HEADER_MIN {
-            return Err(ParseError::InvalidUsa(
-                "protected record length is smaller than the FILE header",
-            ));
+            return Err(ParseError::InvalidUsa);
         }
         if input.len() < record_len {
             return Err(ParseError::Truncated {
-                context: "fixup-protected FILE record",
                 offset: 0,
                 needed: record_len,
                 available: input.len(),
             });
         }
         if usize::try_from(allocated_size).ok() != Some(record_len) {
-            return Err(ParseError::InvalidFileRecord(
-                "allocated size does not equal the USA-protected record length",
-            ));
+            return Err(ParseError::InvalidFileRecord);
         }
         if used_size > allocated_size {
-            return Err(ParseError::InvalidFileRecord(
-                "used size exceeds allocated record size",
-            ));
+            return Err(ParseError::InvalidFileRecord);
         }
 
         if usa_offset % 2 != 0 {
-            return Err(ParseError::InvalidUsa("USA offset is not USHORT-aligned"));
+            return Err(ParseError::InvalidUsa);
         }
         let usa_len = usize::from(usa_count)
             .checked_mul(2)
-            .ok_or(ParseError::IntegerOverflow("USA byte length"))?;
+            .ok_or(ParseError::IntegerOverflow)?;
         let usa_end = usize::from(usa_offset)
             .checked_add(usa_len)
-            .ok_or(ParseError::IntegerOverflow("USA end offset"))?;
+            .ok_or(ParseError::IntegerOverflow)?;
         if usa_end > UPDATE_SEQUENCE_STRIDE - 2 {
-            return Err(ParseError::InvalidUsa(
-                "USA overlaps the first protected sector trailer",
-            ));
+            return Err(ParseError::InvalidUsa);
         }
         if usa_end > record_len {
             return Err(ParseError::Truncated {
-                context: "update sequence array",
                 offset: usize::from(usa_offset),
                 needed: usa_len,
                 available: record_len,
             });
         }
 
-        let usa_sequence_number = u16_at(input, usize::from(usa_offset), "USA sequence number")?;
+        let usa_sequence_number = u16_at(input, usize::from(usa_offset))?;
         let mut data = input
             .get(..record_len)
             .ok_or(ParseError::Truncated {
-                context: "FILE record",
                 offset: 0,
                 needed: record_len,
                 available: input.len(),
@@ -186,31 +172,30 @@ impl FileRecord {
                 .checked_add(1)
                 .and_then(|n| n.checked_mul(UPDATE_SEQUENCE_STRIDE))
                 .and_then(|n| n.checked_sub(2))
-                .ok_or(ParseError::IntegerOverflow("sector trailer offset"))?;
-            let actual = u16_at(&data, trailer_offset, "sector fixup trailer")?;
+                .ok_or(ParseError::IntegerOverflow)?;
+            let actual = u16_at(&data, trailer_offset)?;
             if actual == usa_sequence_number {
                 let replacement_offset = usize::from(usa_offset)
                     .checked_add(2)
                     .and_then(|n| n.checked_add(sector_index.checked_mul(2)?))
-                    .ok_or(ParseError::IntegerOverflow("USA replacement offset"))?;
-                let lo = *slice(&data, replacement_offset, 1, "USA replacement low byte")?
+                    .ok_or(ParseError::IntegerOverflow)?;
+                let lo = *slice(&data, replacement_offset, 1)?
                     .first()
-                    .ok_or(ParseError::InvalidUsa("missing replacement low byte"))?;
+                    .ok_or(ParseError::InvalidUsa)?;
                 let hi = *slice(
                     &data,
                     replacement_offset + 1,
-                    1,
-                    "USA replacement high byte",
+                    1
                 )?
                 .first()
-                .ok_or(ParseError::InvalidUsa("missing replacement high byte"))?;
+                .ok_or(ParseError::InvalidUsa)?;
                 let first = data
                     .get_mut(trailer_offset)
-                    .ok_or(ParseError::InvalidUsa("trailer low byte out of bounds"))?;
+                    .ok_or(ParseError::InvalidUsa)?;
                 *first = lo;
                 let second = data
                     .get_mut(trailer_offset + 1)
-                    .ok_or(ParseError::InvalidUsa("trailer high byte out of bounds"))?;
+                    .ok_or(ParseError::InvalidUsa)?;
                 *second = hi;
                 fixup_statuses.push(SectorFixupStatus::Valid);
             } else {
@@ -412,7 +397,6 @@ where
     if first < record.usa_end || first >= data.len() || !first.is_multiple_of(8) {
         return Err(ParseError::InvalidAttribute {
             offset: first,
-            reason: "first attribute offset overlaps the header/USA, is unaligned, or is outside the record",
         });
     }
 
@@ -430,56 +414,49 @@ where
         if remaining < 4 {
             return Err(ParseError::InvalidAttribute {
                 offset: pos,
-                reason: "trailing attribute bytes too short for end marker",
             });
         }
-        let type_code = u32_at(data, pos, "attribute type")?;
+        let type_code = u32_at(data, pos)?;
         if type_code == 0xffff_ffff {
             saw_end_marker = true;
             break;
         }
 
-        let attr_len_u32 = u32_at(data, pos + 4, "attribute length")?;
+        let attr_len_u32 = u32_at(data, pos + 4)?;
         let attr_len = usize::try_from(attr_len_u32).map_err(|_| ParseError::InvalidAttribute {
             offset: pos,
-            reason: "attribute length does not fit usize",
         })?;
         if attr_len < 0x10 || attr_len % 8 != 0 {
             return Err(ParseError::InvalidAttribute {
                 offset: pos,
-                reason:
-                    "attribute length is smaller than the common header or is not 8-byte aligned",
             });
         }
         let attr_end = pos
             .checked_add(attr_len)
-            .ok_or(ParseError::IntegerOverflow("attribute end offset"))?;
+            .ok_or(ParseError::IntegerOverflow)?;
         if attr_end > end {
             return Err(ParseError::Truncated {
-                context: "attribute",
                 offset: pos,
                 needed: attr_len,
                 available: end.saturating_sub(pos),
             });
         }
 
-        let attr = slice(data, pos, attr_len, "attribute bytes")?;
-        let non_resident = *slice(attr, 8, 1, "attribute non-resident flag")?
+        let attr = slice(data, pos, attr_len)?;
+        let non_resident = *slice(attr, 8, 1)?
             .first()
             .ok_or(ParseError::InvalidAttribute {
                 offset: pos,
-                reason: "missing non-resident flag",
             })?
             != 0;
-        let name_length_chars = *slice(attr, 9, 1, "attribute name length")?.first().ok_or(
+        let name_length_chars = *slice(attr, 9, 1)?.first().ok_or(
             ParseError::InvalidAttribute {
                 offset: pos,
-                reason: "missing name length",
             },
         )?;
-        let name_offset = u16_at(attr, 0x0a, "attribute name offset")?;
-        let flags = u16_at(attr, 0x0c, "attribute flags")?;
-        let instance = u16_at(attr, 0x0e, "attribute instance")?;
+        let name_offset = u16_at(attr, 0x0a)?;
+        let flags = u16_at(attr, 0x0c)?;
+        let instance = u16_at(attr, 0x0e)?;
 
         let fixed_header_len = if non_resident { 0x40 } else { 0x18 };
         let mut name_range = None;
@@ -488,21 +465,19 @@ where
         } else {
             let name_bytes_len = usize::from(name_length_chars)
                 .checked_mul(2)
-                .ok_or(ParseError::IntegerOverflow("attribute name byte length"))?;
+                .ok_or(ParseError::IntegerOverflow)?;
             let name_start = usize::from(name_offset);
             if name_start < fixed_header_len {
                 return Err(ParseError::InvalidAttribute {
                     offset: pos,
-                    reason: "attribute name overlaps the fixed attribute header",
                 });
             }
             let name_end = name_start
                 .checked_add(name_bytes_len)
-                .ok_or(ParseError::IntegerOverflow("attribute name end"))?;
-            let name_bytes = slice(attr, name_start, name_bytes_len, "attribute UTF-16 name")
+                .ok_or(ParseError::IntegerOverflow)?;
+            let name_bytes = slice(attr, name_start, name_bytes_len)
                 .map_err(|_| ParseError::InvalidAttribute {
                     offset: pos,
-                    reason: "attribute name is outside the attribute",
                 })?;
             name_range = Some((name_start, name_end));
             utf16_units(name_bytes)?
@@ -517,24 +492,21 @@ where
             if attr_len < 0x40 {
                 return Err(ParseError::InvalidAttribute {
                     offset: pos,
-                    reason: "non-resident attribute shorter than its fixed header",
                 });
             }
-            let lowest_vcn = u64_at(attr, 0x10, "lowest VCN")?;
-            let highest_vcn = u64_at(attr, 0x18, "highest VCN")?;
+            let lowest_vcn = u64_at(attr, 0x10)?;
+            let highest_vcn = u64_at(attr, 0x18)?;
             if (highest_vcn as i64) < (lowest_vcn as i64) {
                 return Err(ParseError::InvalidAttribute {
                     offset: pos,
-                    reason: "highest VCN is lower than lowest VCN",
                 });
             }
-            let data_runs_offset = u16_at(attr, 0x20, "data runs offset")?;
+            let data_runs_offset = u16_at(attr, 0x20)?;
             if usize::from(data_runs_offset) < fixed_header_len
                 || usize::from(data_runs_offset) > attr_len
             {
                 return Err(ParseError::InvalidAttribute {
                     offset: pos,
-                    reason: "data runs offset overlaps the header or is outside the attribute",
                 });
             }
             if let Some((name_start, name_end)) = name_range {
@@ -542,39 +514,35 @@ where
                 if name_start < attr_len && runs_start < name_end {
                     return Err(ParseError::InvalidAttribute {
                         offset: pos,
-                        reason: "attribute name overlaps non-resident data runs",
                     });
                 }
             }
-            let compression_unit = u16_at(attr, 0x22, "compression unit")?;
-            let allocated_size = u64_at(attr, 0x28, "non-resident allocated size")?;
-            let real_size = u64_at(attr, 0x30, "non-resident real size")?;
-            let initialized_size = u64_at(attr, 0x38, "non-resident initialized size")?;
+            let compression_unit = u16_at(attr, 0x22)?;
+            let allocated_size = u64_at(attr, 0x28)?;
+            let real_size = u64_at(attr, 0x30)?;
+            let initialized_size = u64_at(attr, 0x38)?;
             let has_compression_layout = flags & 0x00ff != 0 || compression_unit != 0;
             let compressed_size = if has_compression_layout && lowest_vcn == 0 {
                 if attr_len < 0x48 || usize::from(data_runs_offset) < 0x48 {
                     return Err(ParseError::InvalidAttribute {
                         offset: pos,
-                        reason: "compressed first segment lacks room for compressed-size field",
                     });
                 }
                 if let Some((name_start, _)) = name_range {
                     if name_start < 0x48 {
                         return Err(ParseError::InvalidAttribute {
                             offset: pos,
-                            reason: "attribute name overlaps compressed-size field",
                         });
                     }
                 }
-                Some(u64_at(attr, 0x40, "non-resident compressed size")?)
+                Some(u64_at(attr, 0x40)?)
             } else {
                 None
             };
             let data_runs = slice(
                 attr,
                 usize::from(data_runs_offset),
-                attr_len - usize::from(data_runs_offset),
-                "non-resident data runs",
+                attr_len - usize::from(data_runs_offset)
             )?;
             AttributeForm::NonResident(NonResidentAttribute {
                 lowest_vcn,
@@ -591,47 +559,41 @@ where
             if attr_len < 0x18 {
                 return Err(ParseError::InvalidAttribute {
                     offset: pos,
-                    reason: "resident attribute shorter than its fixed header",
                 });
             }
-            let value_length = u32_at(attr, 0x10, "resident value length")?;
-            let value_offset = u16_at(attr, 0x14, "resident value offset")?;
+            let value_length = u32_at(attr, 0x10)?;
+            let value_offset = u16_at(attr, 0x14)?;
             if usize::from(value_offset) < 0x18 {
                 return Err(ParseError::InvalidAttribute {
                     offset: pos,
-                    reason: "resident value overlaps the fixed header",
                 });
             }
             let value_len =
                 usize::try_from(value_length).map_err(|_| ParseError::InvalidAttribute {
                     offset: pos,
-                    reason: "resident value length does not fit usize",
                 })?;
             let value_start = usize::from(value_offset);
             let value_end = value_start
                 .checked_add(value_len)
-                .ok_or(ParseError::IntegerOverflow("resident value end"))?;
+                .ok_or(ParseError::IntegerOverflow)?;
             if value_end > attr_len {
                 return Err(ParseError::InvalidAttribute {
                     offset: pos,
-                    reason: "resident value extends beyond the attribute",
                 });
             }
             if let Some((name_start, name_end)) = name_range {
                 if value_len != 0 && name_start < value_end && value_start < name_end {
                     return Err(ParseError::InvalidAttribute {
                         offset: pos,
-                        reason: "resident value overlaps attribute name",
                     });
                 }
             }
-            let indexed_flag = *slice(attr, 0x16, 1, "resident indexed flag")?
+            let indexed_flag = *slice(attr, 0x16, 1)?
                 .first()
                 .ok_or(ParseError::InvalidAttribute {
                     offset: pos,
-                    reason: "missing resident indexed flag",
                 })?;
-            let value = slice(attr, value_start, value_len, "resident attribute value")?;
+            let value = slice(attr, value_start, value_len)?;
             AttributeForm::Resident(ResidentAttribute {
                 value_length,
                 value_offset,
@@ -661,7 +623,6 @@ where
     if !saw_end_marker {
         return Err(ParseError::InvalidAttribute {
             offset: end,
-            reason: "attribute sequence has no 0xffffffff end marker",
         });
     }
     Ok(())

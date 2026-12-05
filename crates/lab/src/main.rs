@@ -151,8 +151,8 @@ fn emit(value: serde_json::Value) {
         Err(poisoned) => poisoned.into_inner(),
     };
     let mut stdout = std::io::stdout().lock();
-    writeln!(stdout, "{value}").expect("write lab JSONL event to stdout");
-    stdout.flush().expect("flush lab JSONL event to stdout");
+    writeln!(stdout, "{value}").unwrap();
+    stdout.flush().unwrap();
 }
 
 fn emit_event(
