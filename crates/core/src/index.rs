@@ -779,15 +779,15 @@ impl Index {
     pub fn dir_path_memo(
         &self,
         dir: usize,
-        cache: &mut std::collections::HashMap<usize, Option<String>>,
-    ) -> Option<String> {
+        cache: &mut std::collections::HashMap<usize, Option<std::rc::Rc<str>>>,
+    ) -> Option<std::rc::Rc<str>> {
         if let Some(cached) = cache.get(&dir) {
             return cached.clone();
         }
         let mut chain: Vec<usize> = Vec::new();
         let mut cur = dir;
         let mut depth = 0usize;
-        let base: Option<String> = loop {
+        let base: Option<std::rc::Rc<str>> = loop {
             if let Some(cached) = cache.get(&cur) {
                 break cached.clone();
             }
@@ -801,9 +801,9 @@ impl Index {
             }
             let links = self.links_of(cur);
             match links.first() {
-                None => break Some(String::new()),
+                None => break Some(std::rc::Rc::from("")),
                 Some(parent_link) if parent_link.parent as usize == cur => {
-                    break Some(String::new())
+                    break Some(std::rc::Rc::from(""))
                 }
                 Some(parent_link) => {
                     chain.push(cur);
@@ -816,7 +816,11 @@ impl Index {
             let next = acc.take().and_then(|prefix| {
                 let links = self.links_of(d);
                 let name = self.names.get_string(links.first()?.name);
-                Some(format!("{}\\{}", prefix, name))
+                let mut s = String::with_capacity(prefix.len() + 1 + name.len());
+                s.push_str(&prefix);
+                s.push('\\');
+                s.push_str(&name);
+                Some(std::rc::Rc::from(s))
             });
             cache.insert(d, next.clone());
             acc = next;
@@ -834,12 +838,16 @@ impl Index {
         &self,
         slot: usize,
         link_idx: usize,
-        cache: &mut std::collections::HashMap<usize, Option<String>>,
+        cache: &mut std::collections::HashMap<usize, Option<std::rc::Rc<str>>>,
     ) -> Option<String> {
         let links = self.links_of(slot);
         let link = *links.get(link_idx).or(links.first())?;
         let prefix = self.dir_path_memo(link.parent as usize, cache)?;
         let leaf = self.names.get_string(link.name);
-        Some(format!("{}\\{}", prefix, leaf))
+        let mut s = String::with_capacity(prefix.len() + 1 + leaf.len());
+        s.push_str(&prefix);
+        s.push('\\');
+        s.push_str(&leaf);
+        Some(s)
     }
 }

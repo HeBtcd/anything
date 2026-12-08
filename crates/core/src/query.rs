@@ -898,31 +898,66 @@ impl Index {
         // scan concatenates fixed chunks in order. Sorting cost one upcased
         // key allocation per hit plus O(n log n) comparisons over long shared
         // prefixes, and it was the dominant cost of large enumerations.
-        let mut hits: Vec<Hit> = Vec::with_capacity(matched.len().min(limit));
-        let mut dir_cache: std::collections::HashMap<usize, Option<String>> =
-            std::collections::HashMap::new();
-        for (slot, link_idx) in matched {
-            let node = &self.nodes_slice()[slot];
-            if let Some(path) = self.path_of_memo(slot, link_idx, &mut dir_cache) {
-                if let Some(prefix) = &q.path_prefix {
-                    let upath = upcase(&path.encode_utf16().collect::<Vec<u16>>());
-                    if upath.len() < prefix.len() || upath[..prefix.len()] != prefix[..] {
-                        total -= 1;
-                        continue;
+        // Materialize hits in parallel chunks over `matched`, each thread
+        // with its own directory cache. Chunks concatenate in order, so the
+        // output order is identical to the single-threaded scan order.
+        let materialize = |chunk: &[(usize, usize)], total: &mut usize| -> Vec<Hit> {
+            let mut dir_cache: std::collections::HashMap<usize, Option<std::rc::Rc<str>>> =
+                std::collections::HashMap::new();
+            let mut out = Vec::with_capacity(chunk.len());
+            for &(slot, link_idx) in chunk {
+                let node = &self.nodes_slice()[slot];
+                if let Some(path) = self.path_of_memo(slot, link_idx, &mut dir_cache) {
+                    if let Some(prefix) = &q.path_prefix {
+                        let upath = upcase(&path.encode_utf16().collect::<Vec<u16>>());
+                        if upath.len() < prefix.len() || upath[..prefix.len()] != prefix[..] {
+                            *total -= 1;
+                            continue;
+                        }
                     }
+                    out.push(Hit {
+                        frn: (slot as u64) | ((node.sequence as u64) << 48),
+                        slot,
+                        path,
+                        size: node.size,
+                        modified: node.modified,
+                        is_dir: node.flags.contains(NodeFlags::IS_DIR),
+                        meta_stale: node.flags.contains(NodeFlags::META_STALE),
+                    });
+                } else {
+                    *total -= 1;
                 }
-                hits.push(Hit {
-                    frn: (slot as u64) | ((node.sequence as u64) << 48),
-                    slot,
-                    path,
-                    size: node.size,
-                    modified: node.modified,
-                    is_dir: node.flags.contains(NodeFlags::IS_DIR),
-                    meta_stale: node.flags.contains(NodeFlags::META_STALE),
-                });
-            } else {
-                total -= 1;
             }
+            out
+        };
+        let mut hits: Vec<Hit> = Vec::with_capacity(matched.len().min(limit));
+        if nthreads > 1 && matched.len() >= 200_000 {
+            let chunk_len = matched.len().div_ceil(nthreads);
+            let total_shared = std::sync::Mutex::new(0usize);
+            let chunks: Vec<&[(usize, usize)]> = matched.chunks(chunk_len).collect();
+            let mut results: Vec<Vec<Hit>> = Vec::with_capacity(chunks.len());
+            std::thread::scope(|s| {
+                let mut handles = Vec::new();
+                for chunk in &chunks {
+                    let mat = &materialize;
+                    let total_shared = &total_shared;
+                    handles.push(s.spawn(move || {
+                        let mut dropped = 0usize;
+                        let out = mat(chunk, &mut dropped);
+                        *total_shared.lock().unwrap() += dropped;
+                        out
+                    }));
+                }
+                for h in handles {
+                    results.push(h.join().unwrap());
+                }
+            });
+            total = total.saturating_sub(*total_shared.lock().unwrap());
+            for chunk_hits in results {
+                hits.extend(chunk_hits);
+            }
+        } else {
+            hits = materialize(&matched, &mut total);
         }
         (hits, total)
     }
