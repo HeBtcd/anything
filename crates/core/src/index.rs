@@ -49,6 +49,8 @@ bitflags_like! {
     }
 }
 
+pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Node {
     pub size: u64,
@@ -83,6 +85,7 @@ pub struct IndexEvent {
     pub parent_frn: u64,
     pub name: Vec<u16>,
     pub kind: EventKind,
+    pub attrs: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -443,32 +446,6 @@ impl Index {
         Some(current)
     }
 
-    pub fn link_could_be_under_root(&self, slot: usize, link_idx: usize, root_slot: usize) -> bool {
-        if slot == root_slot {
-            return true;
-        }
-        let Some(link) = self.link_of(slot, link_idx) else {
-            return false;
-        };
-        let mut current = link.parent as usize;
-        for _ in 0..1024 {
-            if current == root_slot {
-                return true;
-            }
-            let Some(node) = self.nodes.get(current) else {
-                return false;
-            };
-            if !node.flags.contains(NodeFlags::IN_USE) || node.parent == NO_LINK {
-                return false;
-            }
-            let parent = node.parent as usize;
-            if parent == current {
-                return false;
-            }
-            current = parent;
-        }
-        false
-    }
 
     fn clear_slot(&mut self, slot: usize) {
         let old_links = self.links_of(slot);
@@ -555,6 +532,32 @@ impl Index {
         }
     }
 
+    pub fn hydrate_metadata(
+        &mut self,
+        frn: u64,
+        size: u64,
+        created: i64,
+        modified: i64,
+        attrs: u32,
+    ) -> bool {
+        let slot = frn_slot(frn);
+        if slot >= self.nodes.len() {
+            return false;
+        }
+        let node = &mut self.nodes[slot];
+        if !node.flags.contains(NodeFlags::IN_USE) || node.sequence != frn_seq(frn) {
+            return false;
+        }
+        node.size = size;
+        node.created = created;
+        node.modified = modified;
+        node.attrs = attrs;
+        node.flags
+            .set(NodeFlags::IS_DIR, attrs & FILE_ATTRIBUTE_DIRECTORY != 0);
+        node.flags.set(NodeFlags::META_STALE, false);
+        true
+    }
+
     pub fn apply_event(&mut self, ev: &IndexEvent) -> bool {
         let slot = frn_slot(ev.frn);
         let seq = frn_seq(ev.frn);
@@ -572,6 +575,11 @@ impl Index {
                 }
                 self.nodes[slot].sequence = seq;
                 self.nodes[slot].flags.set(NodeFlags::IN_USE, true);
+                self.nodes[slot]
+                    .flags
+                    .set(NodeFlags::IS_DIR, ev.attrs & FILE_ATTRIBUTE_DIRECTORY != 0);
+                self.nodes[slot].attrs = ev.attrs;
+                self.nodes[slot].flags.set(NodeFlags::META_STALE, true);
                 self.set_last_usn(slot, ev.usn);
                 let nid = self.names.intern(&ev.name);
                 let parent = frn_slot(ev.parent_frn) as u32;

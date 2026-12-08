@@ -16,7 +16,6 @@ enum NamePrefilter {
 struct CompiledGlobs {
     matcher: Override,
     positive_count: u64,
-    negative_count: u64,
     prefilter: NamePrefilter,
 }
 
@@ -150,7 +149,6 @@ fn compile_override(globs: &[String], iglobs: &[String]) -> Result<CompiledGlobs
     };
     Ok(CompiledGlobs {
         positive_count: matcher.num_whitelists(),
-        negative_count: matcher.num_ignores(),
         matcher,
         prefilter,
     })
@@ -158,13 +156,6 @@ fn compile_override(globs: &[String], iglobs: &[String]) -> Result<CompiledGlobs
 
 fn volume_relative_path(path: &str) -> &str {
     path.trim_start_matches(|c| c == '\\' || c == '/')
-}
-
-fn has_ignored_parent(matcher: &Override, path: &str) -> bool {
-    Path::new(path)
-        .ancestors()
-        .skip(1)
-        .any(|parent| !parent.as_os_str().is_empty() && matcher.matched(parent, true).is_ignore())
 }
 
 #[derive(Clone)]
@@ -233,7 +224,7 @@ impl RgIgnoreFiles {
         loop {
             let rules = self.dir_ignores(&dir);
             for matcher in [&rules.ignore, &rules.gitignore] {
-                match matcher.matched_path_or_any_parents(&host, is_dir) {
+                match matcher.matched(&host, is_dir) {
                     Match::Ignore(_) => return true,
                     Match::Whitelist(_) => return false,
                     Match::None => {}
@@ -339,6 +330,120 @@ fn contains_subslice(hay: &[u16], needle: &[u16]) -> bool {
         return false;
     }
     hay.windows(needle.len()).any(|w| w == needle)
+}
+
+fn rg_component_passes(
+    compiled: Option<&CompiledGlobs>,
+    rg_ignore_files: Option<&RgIgnoreFiles>,
+    comp_path: &str,
+    basename: &str,
+) -> bool {
+    let comp_match = compiled
+        .map(|compiled| compiled.matcher.matched(Path::new(comp_path), true));
+    if comp_match.as_ref().map(|m| m.is_ignore()).unwrap_or(false) {
+        return false;
+    }
+    let whitelisted = comp_match.as_ref().map(|m| m.is_whitelist()).unwrap_or(false);
+    if basename.len() > 1 && basename.starts_with('.') && !whitelisted {
+        return false;
+    }
+    if !whitelisted {
+        if let Some(ignore_files) = rg_ignore_files {
+            let volume_path = format!("\\{}", comp_path);
+            if ignore_files.ignored(&volume_path, true) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rg_dir_visible_slot(
+    ix: &Index,
+    dir_slot: usize,
+    root_slots: &[usize],
+    compiled: Option<&CompiledGlobs>,
+    rg_ignore_files: Option<&RgIgnoreFiles>,
+    cache: &std::sync::Mutex<std::collections::HashMap<u32, bool>>,
+    depth: usize,
+) -> bool {
+    if root_slots.contains(&dir_slot) {
+        return true;
+    }
+    if let Some(&cached) = cache.lock().unwrap().get(&(dir_slot as u32)) {
+        return cached;
+    }
+    let visible = (|| {
+        if depth >= 1024 {
+            return false;
+        }
+        let Some(node) = ix.nodes_slice().get(dir_slot) else {
+            return false;
+        };
+        if !node.flags.contains(NodeFlags::IN_USE) {
+            return false;
+        }
+        let parent = node.parent as usize;
+        let parent_visible = if node.parent == crate::index::NO_LINK || parent == dir_slot {
+            true
+        } else {
+            rg_dir_visible_slot(
+                ix,
+                parent,
+                root_slots,
+                compiled,
+                rg_ignore_files,
+                cache,
+                depth + 1,
+            )
+        };
+        if !parent_visible {
+            return false;
+        }
+        let Some(path) = ix.path_of(dir_slot, 0) else {
+            return false;
+        };
+        let comp = volume_relative_path(&path);
+        let basename = comp.rsplit('\\').next().unwrap_or(comp);
+        rg_component_passes(compiled, rg_ignore_files, comp, basename)
+    })();
+    cache.lock().unwrap().insert(dir_slot as u32, visible);
+    visible
+}
+
+fn chain_reaches_root(
+    nodes: &[Node],
+    start: usize,
+    root_slot: usize,
+    cache: &mut std::collections::HashMap<(u32, u32), bool>,
+) -> bool {
+    let mut visited: Vec<u32> = Vec::new();
+    let mut current = start;
+    let result = loop {
+        if current == root_slot {
+            break true;
+        }
+        if let Some(&cached) = cache.get(&(current as u32, root_slot as u32)) {
+            break cached;
+        }
+        let Some(node) = nodes.get(current) else {
+            break false;
+        };
+        if !node.flags.contains(NodeFlags::IN_USE) || node.parent == crate::index::NO_LINK {
+            break false;
+        }
+        let parent = node.parent as usize;
+        if parent == current || visited.len() >= 1024 {
+            break false;
+        }
+        visited.push(current as u32);
+        current = parent;
+    };
+    for slot in visited {
+        cache.insert((slot, root_slot as u32), result);
+    }
+    result
 }
 
 fn metadata_matches(q: &Query, node: &Node) -> bool {
@@ -468,9 +573,10 @@ impl Index {
         ascii_fastpath: bool,
         limit: usize,
     ) -> (Vec<Hit>, usize) {
-        self.find_fast_with_path_filter(q, upcase, ascii_fastpath, limit, None, None)
+        self.find_fast_with_path_filter(q, upcase, ascii_fastpath, limit, None, None, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn find_fast_with_path_filter(
         &self,
         q: &Query,
@@ -479,6 +585,7 @@ impl Index {
         limit: usize,
         path_filter: Option<&(dyn Fn(&str, bool) -> bool + Sync)>,
         root_slots: Option<&[usize]>,
+        pre_path_filter: Option<&(dyn Fn(usize, usize) -> bool + Sync)>,
     ) -> (Vec<Hit>, usize) {
         let need_names = q.name_substring.is_some() || q.exts.is_some();
         let ascii_needle_bits = if ascii_fastpath && q.exts.is_none() {
@@ -545,6 +652,8 @@ impl Index {
         let scan_slots = |slots: &[usize]| -> (usize, Vec<(usize, usize)>) {
             let mut total = 0usize;
             let mut matched: Vec<(usize, usize)> = Vec::new();
+            let mut root_cache: std::collections::HashMap<(u32, u32), bool> =
+                std::collections::HashMap::new();
             for &slot in slots {
                 let node = &nodes[slot];
                 if !node.flags.contains(NodeFlags::IN_USE) {
@@ -574,10 +683,21 @@ impl Index {
                         continue;
                     }
                     if let Some(slots) = root_slots {
-                        if !slots
-                            .iter()
-                            .any(|root| self.link_could_be_under_root(slot, link_idx, *root))
-                        {
+                        let under = slots.iter().any(|root| {
+                            slot == *root
+                                || chain_reaches_root(
+                                    nodes,
+                                    link.parent as usize,
+                                    *root,
+                                    &mut root_cache,
+                                )
+                        });
+                        if !under {
+                            continue;
+                        }
+                    }
+                    if let Some(pre) = pre_path_filter {
+                        if !pre(slot, link_idx) {
                             continue;
                         }
                     }
@@ -793,10 +913,37 @@ impl Index {
             .unwrap_or(false);
         let needs_find_filter = predicates.needs_path_filter();
         let has_roots = !q.roots.is_empty();
-        let needs_path_filter =
-            needs_glob_filter || needs_find_filter || q.path_prefix.is_some() || has_roots;
+        let volume_rooted = q.roots.iter().any(|root| root.canonical == "\\");
+        let root_slots_vec: Vec<usize> = if !has_roots || volume_rooted {
+            Vec::new()
+        } else {
+            q.roots
+                .iter()
+                .filter_map(|root| self.slot_for_path(&root.canonical))
+                .collect()
+        };
+        let roots_fully_resolved =
+            !has_roots || volume_rooted || root_slots_vec.len() == q.roots.len();
+        let needs_string_filter =
+            needs_glob_filter || needs_find_filter || q.rg_filters || q.path_prefix.is_some();
+        let rg_pre_active = needs_glob_filter || q.rg_filters;
+        let rg_dir_cache: std::sync::Mutex<std::collections::HashMap<u32, bool>> =
+            std::sync::Mutex::new(std::collections::HashMap::new());
+        let pre_path_filter = |slot: usize, link_idx: usize| -> bool {
+            let Some(link) = self.link_of(slot, link_idx) else {
+                return false;
+            };
+            rg_dir_visible_slot(
+                self,
+                link.parent as usize,
+                &root_slots_vec,
+                compiled.as_ref(),
+                rg_ignore_files.as_ref(),
+                &rg_dir_cache,
+                0,
+            )
+        };
         let path_filter = |path: &str, is_dir: bool| {
-            let mut root_relative = String::new();
             if has_roots {
                 let mut matched_root = false;
                 for root in &q.roots {
@@ -808,7 +955,7 @@ impl Index {
                     {
                         continue;
                     }
-                    root_relative = root_match.relative;
+                    let _ = &root_match;
                     matched_root = true;
                     break;
                 }
@@ -821,49 +968,41 @@ impl Index {
                     return false;
                 }
             }
-            let mut override_whitelisted = false;
-            if needs_glob_filter {
-                let compiled = compiled.as_ref().expect("glob filter without matcher");
+            if needs_glob_filter || q.rg_filters {
+                // The parent directory chain was already verified by the
+                // pre-path slot filter, so only the leaf entry is evaluated here:
+                // override globs, hidden name, and ignore-file rules.
+                let compiled = if needs_glob_filter {
+                    Some(compiled.as_ref().expect("glob filter without matcher"))
+                } else {
+                    None
+                };
                 let candidate = volume_relative_path(path);
-                if compiled.negative_count > 0 && has_ignored_parent(&compiled.matcher, candidate) {
+                let leaf_match =
+                    compiled.map(|compiled| compiled.matcher.matched(Path::new(candidate), is_dir));
+                if leaf_match.as_ref().map(|m| m.is_ignore()).unwrap_or(false) {
                     return false;
                 }
-                let matched = compiled.matcher.matched(Path::new(candidate), is_dir);
-                let included = if matched.is_whitelist() {
-                    override_whitelisted = true;
-                    true
-                } else if matched.is_ignore() {
-                    false
-                } else {
-                    compiled.positive_count == 0
-                };
-                if !included {
+                let whitelisted = leaf_match
+                    .as_ref()
+                    .map(|m| m.is_whitelist())
+                    .unwrap_or(false);
+                let basename = candidate
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or(candidate);
+                if basename.len() > 1 && basename.starts_with('.') && !whitelisted {
                     return false;
                 }
-            }
-            if q.rg_filters {
-                let relative = if has_roots {
-                    root_relative.as_str()
-                } else {
-                    volume_relative_path(path)
-                };
-                let parts = relative.split('/').filter(|part| !part.is_empty()).collect::<Vec<_>>();
-                let mut hidden_leaf = false;
-                for (index, part) in parts.iter().enumerate() {
-                    if part.len() > 1 && part.starts_with('.') {
-                        if index + 1 < parts.len() {
+                if !whitelisted {
+                    if let Some(ignore_files) = &rg_ignore_files {
+                        if ignore_files.ignored(path, is_dir) {
                             return false;
                         }
-                        hidden_leaf = true;
                     }
                 }
-                if hidden_leaf && !override_whitelisted {
-                    return false;
-                }
-            }
-            if !override_whitelisted {
-                if let Some(ignore_files) = &rg_ignore_files {
-                    if ignore_files.ignored(path, is_dir) {
+                if let Some(compiled) = compiled {
+                    if compiled.positive_count > 0 && !whitelisted {
                         return false;
                     }
                 }
@@ -874,20 +1013,21 @@ impl Index {
             }
             true
         };
-        let path_filter: Option<&(dyn Fn(&str, bool) -> bool + Sync)> = if needs_path_filter {
+        let pass_string_filter = needs_string_filter || !roots_fully_resolved;
+        let path_filter: Option<&(dyn Fn(&str, bool) -> bool + Sync)> = if pass_string_filter {
             Some(&path_filter)
         } else {
             None
         };
-        let root_slots = if !has_roots || q.roots.iter().any(|root| root.canonical == "\\") {
+        let pre_path_filter: Option<&(dyn Fn(usize, usize) -> bool + Sync)> = if rg_pre_active {
+            Some(&pre_path_filter)
+        } else {
+            None
+        };
+        let root_slots = if root_slots_vec.is_empty() {
             None
         } else {
-            Some(
-                q.roots
-                    .iter()
-                    .filter_map(|root| self.slot_for_path(&root.canonical))
-                    .collect::<Vec<_>>(),
-            )
+            Some(root_slots_vec.as_slice())
         };
         Ok(self.find_fast_with_path_filter(
             &effective_q,
@@ -895,7 +1035,8 @@ impl Index {
             ascii_fastpath,
             limit,
             path_filter,
-            root_slots.as_deref(),
+            root_slots,
+            pre_path_filter,
         ))
     }
 }

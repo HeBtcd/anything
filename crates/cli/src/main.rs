@@ -32,7 +32,7 @@ enum Cmd {
         type_: Option<String>,
         #[arg(
             long,
-            allow_negative_numbers = true,
+            allow_hyphen_values = true,
             help = "GNU find -size predicate, such as 1M, +512c, or -2"
         )]
         size: Option<String>,
@@ -120,8 +120,8 @@ enum Cmd {
             help = "case-insensitive glob, repeatable, like rg --iglob; wins over -g"
         )]
         iglob: Vec<String>,
-        #[arg(long, default_value = "C")]
-        vol: String,
+        #[arg(long, help = "volume letter; defaults to the volume of the current directory")]
+        vol: Option<String>,
         #[arg(long, default_value_t = 300)]
         timeout: u64,
         #[arg(long)]
@@ -708,9 +708,16 @@ fn main() -> Result<()> {
                     serde_json::json!({"error": "bad_args", "arg": "pattern", "expected": "at least one positional pattern, -g/--glob, or --iglob"}),
                 );
             }
+            let (volume, roots) = resolve_roots(&[], ".", vol);
+            let find_args = daemon::FindArgs {
+                type_: Some("f".to_string()),
+                ..Default::default()
+            };
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
             loop {
-                if let Ok(resp) = daemon::query_daemon(&vol, &globs, &iglobs, 5) {
+                if let Ok(resp) = daemon::query_daemon_scoped(
+                    &volume, &globs, &iglobs, &find_args, &roots, 5, true,
+                ) {
                     if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) {
                         let total = resp
                             .get("total_matches")

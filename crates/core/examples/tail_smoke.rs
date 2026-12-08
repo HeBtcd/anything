@@ -59,7 +59,7 @@ fn main() {
                     );
                 }
             }
-            let (a, s, m) = apply_batch(&mut index, rec);
+            let (a, s, m, _hydrate) = apply_batch(&mut index, rec);
             total_applied += a;
             total_skipped += s;
             if m > last_usn {

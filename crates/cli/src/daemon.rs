@@ -147,6 +147,7 @@ fn drain_journal(
         }
     };
     let mut ix = shared.index.write().unwrap();
+    let mut hydrate: Vec<u64> = Vec::new();
     for batch in batches {
         let batch = match batch {
             Ok(b) => b,
@@ -158,13 +159,33 @@ fn drain_journal(
             }
         };
         for rec in batch.records() {
-            let (_a, s, m) = anything_core::tail::apply_batch(&mut ix, rec);
+            let (_a, s, m, h) = anything_core::tail::apply_batch(&mut ix, rec);
+            hydrate.extend(h);
             if s > 0 {
                 *shared.skipped.write().unwrap() += s as u64;
             }
             if m > max_usn {
                 max_usn = m;
             }
+        }
+    }
+    hydrate.sort_unstable();
+    hydrate.dedup();
+    for frn in hydrate {
+        let slot = anything_core::index::frn_slot(frn);
+        let Some(path) = ix.path_of(slot, 0) else {
+            continue;
+        };
+        let host = format!("\\\\?\\{}:{}", shared.volume, path);
+        use std::os::windows::fs::MetadataExt;
+        if let Ok(md) = std::fs::symlink_metadata(&host) {
+            ix.hydrate_metadata(
+                frn,
+                md.file_size(),
+                md.creation_time() as i64,
+                md.last_write_time() as i64,
+                md.file_attributes(),
+            );
         }
     }
     drop(ix);

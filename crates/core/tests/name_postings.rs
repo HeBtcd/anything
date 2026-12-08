@@ -49,6 +49,7 @@ fn event(usn: i64, slot: u64, parent: u64, name: &str, kind: EventKind) -> Index
         parent_frn: mkfrn(parent, 1),
         name: utf16(name),
         kind,
+        attrs: 0,
     }
 }
 
