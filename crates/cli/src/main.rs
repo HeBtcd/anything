@@ -27,8 +27,24 @@ enum Cmd {
         vol: String,
         #[arg(long)]
         ext: Vec<String>,
-        #[arg(long)]
-        path: Option<String>,
+        #[arg(long, help = "path prefix constraint; use --path for GNU find -path")]
+        prefix: Option<String>,
+        #[arg(long, help = "GNU find -name fnmatch pattern, repeatable")]
+        name: Vec<String>,
+        #[arg(long, help = "GNU find -iname fnmatch pattern, repeatable")]
+        iname: Vec<String>,
+        #[arg(long, help = "GNU find -path fnmatch pattern, repeatable")]
+        path: Vec<String>,
+        #[arg(long, help = "GNU find -ipath fnmatch pattern, repeatable")]
+        ipath: Vec<String>,
+        #[arg(long = "type", help = "GNU find -type: f or d")]
+        type_: Option<String>,
+        #[arg(long, allow_negative_numbers = true, help = "GNU find -size predicate, such as 1M, +512c, or -2")]
+        size: Option<String>,
+        #[arg(long, allow_negative_numbers = true, help = "GNU find -mtime predicate, such as 0, +7, or -1")]
+        mtime: Option<String>,
+        #[arg(long, help = "GNU find -maxdepth, with the volume root as depth 0")]
+        maxdepth: Option<usize>,
         #[arg(long, default_value_t = 500)]
         max_results: usize,
         #[arg(long, default_value_t = 8192)]
@@ -263,9 +279,6 @@ fn compose_groups(
     }
     globs.extend(glob.iter().cloned());
     iglobs.extend(iglob.iter().cloned());
-    if globs.is_empty() && iglobs.is_empty() {
-        err_exit(serde_json::json!({"error": "bad_args", "arg": "pattern", "expected": "at least one positional pattern, -g/--glob, or --iglob"}));
-    }
     Ok((globs, iglobs))
 }
 
@@ -344,6 +357,9 @@ fn main() -> Result<()> {
             case_sensitive,
         } => {
             let (globs, iglobs) = compose_groups(&pattern, &glob, &iglob, case_sensitive)?;
+            if globs.is_empty() && iglobs.is_empty() {
+                err_exit(serde_json::json!({"error": "bad_args", "arg": "pattern", "expected": "at least one positional pattern, -g/--glob, or --iglob"}));
+            }
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
             loop {
                 if let Ok(resp) = daemon::query_daemon(&vol, &globs, &iglobs, 5) {
@@ -384,15 +400,39 @@ fn main() -> Result<()> {
             iglob,
             vol,
             ext,
+            prefix,
+            name,
+            iname,
             path,
+            ipath,
+            type_,
+            size,
+            mtime,
+            maxdepth,
             max_results,
             max_bytes,
             json,
             case_sensitive,
         } => {
             let (globs, iglobs) = compose_groups(&pattern, &glob, &iglob, case_sensitive)?;
-            if ext.is_empty() && path.is_none() {
-                match daemon::query_daemon(&vol, &globs, &iglobs, max_results) {
+            let find_args = daemon::FindArgs {
+                name,
+                iname,
+                path,
+                ipath,
+                type_,
+                size,
+                mtime,
+                maxdepth,
+            };
+            if globs.is_empty() && iglobs.is_empty() && find_args.is_empty() {
+                err_exit(serde_json::json!({"error": "bad_args", "arg": "pattern", "expected": "at least one positional pattern, -g/--glob, --iglob, or GNU find predicate"}));
+            }
+            if let Err((arg, detail)) = find_args.compile() {
+                err_exit(serde_json::json!({"error": "bad_args", "arg": arg, "expected": "GNU find predicate syntax", "detail": detail}));
+            }
+            if ext.is_empty() && prefix.is_none() {
+                match daemon::query_daemon_with_find(&vol, &globs, &iglobs, &find_args, max_results) {
                     Ok(resp) if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
                         if json {
                             println!("{}", serde_json::to_string(&resp)?);
@@ -443,16 +483,27 @@ fn main() -> Result<()> {
                             .collect(),
                     )
                 },
-                path_prefix: path
+                path_prefix: prefix
                     .as_ref()
                     .map(|p| upcase(&p.encode_utf16().collect::<Vec<_>>())),
                 files: true,
                 dirs: true,
                 ..Default::default()
             };
+            let predicates = find_args
+                .compile()
+                .map_err(|(_, detail)| anyhow::anyhow!(detail))?;
             let t0 = std::time::Instant::now();
             let (hits, total) = index
-                .find_override(&globs, &iglobs, &q, &upcase, ascii_fastpath, max_results)
+                .find_with_predicates(
+                    &globs,
+                    &iglobs,
+                    &predicates,
+                    &q,
+                    &upcase,
+                    ascii_fastpath,
+                    max_results,
+                )
                 .map_err(|e| anyhow::anyhow!(e))?;
             let query_el = t0.elapsed();
 

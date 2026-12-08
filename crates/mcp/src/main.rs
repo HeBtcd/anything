@@ -154,6 +154,26 @@ fn tools_list() -> Value {
                             "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}, "minItems": 1}],
                             "description": "Case-insensitive globs, exactly like repeatable rg --iglob. Higher precedence than glob. Example: {glob: '*.rs', iglob: '!x.rs'} matches like rg -g '*.rs' --iglob '!x.rs'."
                         },
+                        "name": {
+                            "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}, "minItems": 1}],
+                            "description": "GNU find -name fnmatch pattern applied to the basename. Repeatable; multiple patterns are ANDed. Unlike rg/gitignore globs: '*' and '?' can match '/', '{}' is literal, '**' has no recursive meaning, leading '!' is literal, and trailing '/' has no directory-only meaning."
+                        },
+                        "iname": {
+                            "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}, "minItems": 1}],
+                            "description": "Case-insensitive GNU find -iname fnmatch pattern. Same fnmatch language as name."
+                        },
+                        "path": {
+                            "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}, "minItems": 1}],
+                            "description": "GNU find -path fnmatch pattern applied to the volume-relative path with '/' separators and no leading slash. '*' and '?' can cross '/', '{}' is literal, and '**' is just two ordinary stars. Repeatable; multiple patterns are ANDed."
+                        },
+                        "ipath": {
+                            "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}, "minItems": 1}],
+                            "description": "Case-insensitive GNU find -ipath fnmatch pattern. Same path language as path."
+                        },
+                        "type": {"type": "string", "enum": ["f", "d"], "description": "GNU find -type. anything supports 'f' for files and 'd' for directories."},
+                        "size": {"type": "string", "description": "GNU find -size predicate: optional '+'/'-', number, optional unit c/w/b/k/M/G. Unitless and b mean 512-byte blocks; sizes are rounded up before comparison. Examples: '1M', '+512c', '-2'."},
+                        "mtime": {"type": "string", "description": "GNU find -mtime predicate: optional '+'/'-' and integer days. The age is truncated to whole 24-hour periods before comparison. Examples: '0', '+7', '-1'."},
+                        "maxdepth": {"type": "integer", "minimum": 0, "description": "GNU find -maxdepth analogue. The volume root is depth 0, immediate children are depth 1."},
                         "volume": {"type": "string", "default": "C"},
                         "limit": {"type": "integer", "minimum": 1, "default": 100}
                     },
@@ -217,6 +237,14 @@ fn call_tool(id: &Value, params: &Value) -> String {
                     _ => Err(()),
                 }
             }
+            fn opt_scalar(args: &Value, key: &str) -> Result<Option<String>, ()> {
+                match args.get(key) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(Value::String(s)) => Ok(Some(s.clone())),
+                    Some(Value::Number(n)) if n.is_u64() || n.is_i64() => Ok(Some(n.to_string())),
+                    _ => Err(()),
+                }
+            }
             let bad = |arg: &str, expected: &str| {
                 tool_result_error(
                     id,
@@ -236,14 +264,40 @@ fn call_tool(id: &Value, params: &Value) -> String {
                 Ok(v) => v,
                 Err(()) => return bad("iglob", "string or array of strings"),
             };
+            let mut find_lists: Vec<(&str, Option<Vec<String>>)> = Vec::new();
+            for key in ["name", "iname", "path", "ipath"] {
+                let value = match opt_globs(&args, key) {
+                    Ok(value) => value,
+                    Err(()) => return bad(key, "string or array of strings"),
+                };
+                find_lists.push((key, value));
+            }
+            let mut find_scalars: Vec<(&str, Option<String>)> = Vec::new();
+            for key in ["type", "size", "mtime"] {
+                let value = match opt_scalar(&args, key) {
+                    Ok(value) => value,
+                    Err(()) => return bad(key, "string"),
+                };
+                find_scalars.push((key, value));
+            }
+            let maxdepth = match args.get("maxdepth") {
+                None | Some(Value::Null) => None,
+                Some(value) => match value.as_u64() {
+                    Some(depth) => Some(depth),
+                    None => return bad("maxdepth", "integer>=0"),
+                },
+            };
+            let has_find_predicates = find_lists.iter().any(|(_, value)| value.is_some())
+                || find_scalars.iter().any(|(_, value)| value.is_some())
+                || maxdepth.is_some();
             let grouped = group_g.is_some() || group_i.is_some();
             if grouped && pattern.is_some() {
                 return bad("pattern", "cannot be combined with glob/iglob");
             }
-            if !grouped && pattern.is_none() {
+            if !grouped && pattern.is_none() && !has_find_predicates {
                 return bad(
                     "pattern",
-                    "string or array of strings; or glob/iglob groups",
+                    "string or array of strings; glob/iglob groups; or GNU find predicates",
                 );
             }
             let case_sensitive = match args.get("case_sensitive") {
@@ -265,7 +319,7 @@ fn call_tool(id: &Value, params: &Value) -> String {
                     None => return tool_result_error(id, &json!({"error": "bad_args", "tool": "find", "arg": "limit", "expected": "integer>=1"}).to_string()),
                 },
             };
-            if grouped {
+            let mut req = if grouped {
                 let mut req = json!({"op": "find", "limit": limit});
                 if let Some(g) = group_g {
                     req["glob"] = json!(g);
@@ -274,9 +328,25 @@ fn call_tool(id: &Value, params: &Value) -> String {
                     req["iglob"] = json!(i);
                 }
                 req
+            } else if let Some(pattern) = pattern {
+                json!({"op": "find", "pattern": pattern, "case_sensitive": case_sensitive, "limit": limit})
             } else {
-                json!({"op": "find", "pattern": pattern.unwrap(), "case_sensitive": case_sensitive, "limit": limit})
+                json!({"op": "find", "limit": limit})
+            };
+            for (key, value) in find_lists {
+                if let Some(value) = value {
+                    req[key] = json!(value);
+                }
             }
+            for (key, value) in find_scalars {
+                if let Some(value) = value {
+                    req[key] = json!(value);
+                }
+            }
+            if let Some(depth) = maxdepth {
+                req["maxdepth"] = json!(depth);
+            }
+            req
         }
         "checkpoint" => json!({"op": "checkpoint"}),
         "since" => {

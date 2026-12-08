@@ -1,4 +1,7 @@
 use anyhow::{Context, Result};
+use anything_core::find::{
+    parse_find_type, parse_mtime_spec, parse_size_spec, FindPredicates, Fnmatch,
+};
 use anything_core::index::Index;
 use anything_core::query::Query;
 use std::io::{BufRead, BufReader, Write};
@@ -14,6 +17,81 @@ pub struct Shared {
     pub skipped: RwLock<u64>,
     pub token: String,
     pub ascii_fastpath: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct FindArgs {
+    pub name: Vec<String>,
+    pub iname: Vec<String>,
+    pub path: Vec<String>,
+    pub ipath: Vec<String>,
+    pub type_: Option<String>,
+    pub size: Option<String>,
+    pub mtime: Option<String>,
+    pub maxdepth: Option<usize>,
+}
+
+impl FindArgs {
+    pub fn is_empty(&self) -> bool {
+        self.name.is_empty()
+            && self.iname.is_empty()
+            && self.path.is_empty()
+            && self.ipath.is_empty()
+            && self.type_.is_none()
+            && self.size.is_none()
+            && self.mtime.is_none()
+            && self.maxdepth.is_none()
+    }
+
+    pub fn compile(&self) -> std::result::Result<FindPredicates, (&'static str, String)> {
+        let mut out = FindPredicates::default();
+        out.names
+            .extend(self.name.iter().map(|p| Fnmatch::new(p, false)));
+        out.names
+            .extend(self.iname.iter().map(|p| Fnmatch::new(p, true)));
+        out.paths
+            .extend(self.path.iter().map(|p| Fnmatch::new(p, false)));
+        out.paths
+            .extend(self.ipath.iter().map(|p| Fnmatch::new(p, true)));
+        if let Some(value) = &self.type_ {
+            out.file_type = Some(parse_find_type(value).map_err(|e| ("type", e))?);
+        }
+        if let Some(value) = &self.size {
+            out.size = Some(parse_size_spec(value).map_err(|e| ("size", e))?);
+        }
+        if let Some(value) = &self.mtime {
+            out.mtime = Some(parse_mtime_spec(value).map_err(|e| ("mtime", e))?);
+        }
+        out.maxdepth = self.maxdepth;
+        Ok(out)
+    }
+
+    pub fn put_json(&self, req: &mut serde_json::Value) {
+        if !self.name.is_empty() {
+            req["name"] = serde_json::json!(self.name);
+        }
+        if !self.iname.is_empty() {
+            req["iname"] = serde_json::json!(self.iname);
+        }
+        if !self.path.is_empty() {
+            req["path"] = serde_json::json!(self.path);
+        }
+        if !self.ipath.is_empty() {
+            req["ipath"] = serde_json::json!(self.ipath);
+        }
+        if let Some(value) = &self.type_ {
+            req["type"] = serde_json::json!(value);
+        }
+        if let Some(value) = &self.size {
+            req["size"] = serde_json::json!(value);
+        }
+        if let Some(value) = &self.mtime {
+            req["mtime"] = serde_json::json!(value);
+        }
+        if let Some(value) = self.maxdepth {
+            req["maxdepth"] = serde_json::json!(value);
+        }
+    }
 }
 
 fn state_dir() -> Result<std::path::PathBuf> {
@@ -206,7 +284,7 @@ fn handle_request(line: &str, shared: &Arc<Shared>) -> String {
     }
     match req.get("op").and_then(|o| o.as_str()) {
         Some("find") => {
-            fn parse_globs(req: &serde_json::Value, key: &str) -> Result<Option<Vec<String>>, ()> {
+            fn parse_strings(req: &serde_json::Value, key: &str) -> Result<Option<Vec<String>>, ()> {
                 match req.get(key) {
                     None | Some(serde_json::Value::Null) => Ok(None),
                     Some(serde_json::Value::String(s)) => Ok(Some(vec![s.clone()])),
@@ -223,27 +301,87 @@ fn handle_request(line: &str, shared: &Arc<Shared>) -> String {
                     _ => Err(()),
                 }
             }
-            let bad_patterns = || {
+            fn parse_scalar(req: &serde_json::Value, key: &str) -> Result<Option<String>, ()> {
+                match req.get(key) {
+                    None | Some(serde_json::Value::Null) => Ok(None),
+                    Some(serde_json::Value::String(s)) => Ok(Some(s.clone())),
+                    Some(serde_json::Value::Number(n)) if n.is_u64() || n.is_i64() => {
+                        Ok(Some(n.to_string()))
+                    }
+                    _ => Err(()),
+                }
+            }
+            let bad_arg = |arg: &str, expected: &str| {
                 err_json_with(
                     "bad_args",
                     serde_json::json!({
                         "op": "find",
-                        "arg": "pattern",
-                        "expected": "string or array of strings; or glob/iglob groups",
+                        "arg": arg,
+                        "expected": expected,
                     }),
                 )
             };
-            let pattern = match parse_globs(&req, "pattern") {
+            let bad_patterns = || {
+                bad_arg(
+                    "pattern",
+                    "string or array of strings; glob/iglob groups; or GNU find predicates",
+                )
+            };
+            let pattern = match parse_strings(&req, "pattern") {
                 Ok(v) => v,
                 Err(()) => return bad_patterns(),
             };
-            let group_g = match parse_globs(&req, "glob") {
+            let group_g = match parse_strings(&req, "glob") {
                 Ok(v) => v,
                 Err(()) => return bad_patterns(),
             };
-            let group_i = match parse_globs(&req, "iglob") {
+            let group_i = match parse_strings(&req, "iglob") {
                 Ok(v) => v,
                 Err(()) => return bad_patterns(),
+            };
+            let mut find_args = FindArgs::default();
+            for (key, target) in [
+                ("name", &mut find_args.name),
+                ("iname", &mut find_args.iname),
+                ("path", &mut find_args.path),
+                ("ipath", &mut find_args.ipath),
+            ] {
+                *target = match parse_strings(&req, key) {
+                    Ok(Some(values)) => values,
+                    Ok(None) => Vec::new(),
+                    Err(()) => return bad_arg(key, "string or array of strings"),
+                };
+            }
+            for (key, target) in [
+                ("type", &mut find_args.type_),
+                ("size", &mut find_args.size),
+                ("mtime", &mut find_args.mtime),
+            ] {
+                *target = match parse_scalar(&req, key) {
+                    Ok(value) => value,
+                    Err(()) => return bad_arg(key, "string"),
+                };
+            }
+            find_args.maxdepth = match req.get("maxdepth") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(value) => match value.as_u64() {
+                    Some(depth) => Some(depth as usize),
+                    None => return bad_arg("maxdepth", "integer>=0"),
+                },
+            };
+            let predicates = match find_args.compile() {
+                Ok(predicates) => predicates,
+                Err((arg, detail)) => {
+                    return err_json_with(
+                        "bad_args",
+                        serde_json::json!({
+                            "op": "find",
+                            "arg": arg,
+                            "expected": "GNU find predicate syntax",
+                            "detail": detail,
+                        }),
+                    );
+                }
             };
             let grouped = group_g.is_some() || group_i.is_some();
             if grouped && pattern.is_some() {
@@ -268,8 +406,10 @@ fn handle_request(line: &str, shared: &Arc<Shared>) -> String {
                 } else {
                     (patterns, Vec::new())
                 }
-            } else {
+            } else if find_args.is_empty() {
                 return bad_patterns();
+            } else {
+                (Vec::new(), Vec::new())
             };
             let limit = req.get("limit").and_then(|l| l.as_u64()).unwrap_or(100) as usize;
             let ix = shared.index.read().unwrap();
@@ -280,9 +420,10 @@ fn handle_request(line: &str, shared: &Arc<Shared>) -> String {
                 ..Default::default()
             };
             let t0 = std::time::Instant::now();
-            let (hits, total) = match ix.find_override(
+            let (hits, total) = match ix.find_with_predicates(
                 &globs,
                 &iglobs,
+                &predicates,
                 &q,
                 &upcase,
                 shared.ascii_fastpath,
@@ -545,13 +686,151 @@ pub fn query_daemon(
     iglobs: &[String],
     limit: usize,
 ) -> std::result::Result<serde_json::Value, &'static str> {
-    call_daemon(
-        volspec,
-        serde_json::json!({
-            "op": "find",
-            "glob": globs,
-            "iglob": iglobs,
-            "limit": limit,
-        }),
-    )
+    query_daemon_with_find(volspec, globs, iglobs, &FindArgs::default(), limit)
+}
+
+fn find_request(
+    globs: &[String],
+    iglobs: &[String],
+    find_args: &FindArgs,
+    limit: usize,
+) -> serde_json::Value {
+    let mut req = serde_json::json!({
+        "op": "find",
+        "limit": limit,
+    });
+    if !globs.is_empty() {
+        req["glob"] = serde_json::json!(globs);
+    }
+    if !iglobs.is_empty() {
+        req["iglob"] = serde_json::json!(iglobs);
+    }
+    find_args.put_json(&mut req);
+    req
+}
+
+pub fn query_daemon_with_find(
+    volspec: &str,
+    globs: &[String],
+    iglobs: &[String],
+    find_args: &FindArgs,
+    limit: usize,
+) -> std::result::Result<serde_json::Value, &'static str> {
+    call_daemon(volspec, find_request(globs, iglobs, find_args, limit))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anything_core::index::RecordData;
+
+    fn mkfrn(slot: u64, sequence: u16) -> u64 {
+        slot | ((sequence as u64) << 48)
+    }
+
+    fn utf16(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    fn record(is_dir: bool, parent: u64, name: &str) -> RecordData {
+        RecordData {
+            is_dir,
+            names: vec![(mkfrn(parent, 1), utf16(name), 1)],
+            ..Default::default()
+        }
+    }
+
+    fn test_upcase() -> anything_ntfs_parse::UpCaseTable {
+        let mut bytes = Vec::with_capacity(anything_ntfs_parse::UPCASE_BYTE_LEN);
+        for unit in 0..=u16::MAX {
+            let mapped = if (b'a' as u16..=b'z' as u16).contains(&unit) {
+                unit - 32
+            } else {
+                unit
+            };
+            bytes.extend_from_slice(&mapped.to_le_bytes());
+        }
+        anything_ntfs_parse::UpCaseTable::parse(&bytes).expect("upcase")
+    }
+
+    fn test_shared() -> Arc<Shared> {
+        let mut ix = Index::new(0);
+        ix.upsert_record(mkfrn(5, 5), &record(true, 5, "."));
+        ix.upsert_record(mkfrn(6, 1), &record(true, 5, "Dev"));
+        ix.upsert_record(mkfrn(7, 1), &record(true, 6, "src"));
+        ix.upsert_record(mkfrn(8, 1), &record(false, 7, "main.rs"));
+        let mut small = record(false, 7, "small.bin");
+        small.size = 513;
+        ix.upsert_record(mkfrn(9, 1), &small);
+        Arc::new(Shared {
+            index: RwLock::new(ix),
+            upcase: test_upcase(),
+            usn: RwLock::new(0),
+            journal_id: 1,
+            health: RwLock::new("ready"),
+            skipped: RwLock::new(0),
+            token: "t".to_string(),
+            ascii_fastpath: true,
+        })
+    }
+
+    fn request(shared: &Arc<Shared>, value: serde_json::Value) -> serde_json::Value {
+        let mut value = value;
+        value["token"] = serde_json::json!("t");
+        serde_json::from_str(&handle_request(&value.to_string(), shared)).expect("response json")
+    }
+
+    #[test]
+    fn find_predicates_do_not_require_rg_patterns() {
+        let shared = test_shared();
+        let resp = request(
+            &shared,
+            serde_json::json!({"op": "find", "name": "*.bin", "type": "f", "size": "2"}),
+        );
+        assert_eq!(resp["ok"], true, "{resp}");
+        assert_eq!(resp["total_matches"], 1, "{resp}");
+        assert_eq!(resp["hits"][0], r"\Dev\src\small.bin", "{resp}");
+    }
+
+    #[test]
+    fn find_predicates_compose_with_rg_groups() {
+        let shared = test_shared();
+        let resp = request(
+            &shared,
+            serde_json::json!({"op": "find", "iglob": "*.rs", "name": "main.*"}),
+        );
+        assert_eq!(resp["ok"], true, "{resp}");
+        assert_eq!(resp["total_matches"], 1, "{resp}");
+        assert_eq!(resp["hits"][0], r"\Dev\src\main.rs", "{resp}");
+    }
+
+    #[test]
+    fn invalid_find_predicate_is_structured_bad_args() {
+        let shared = test_shared();
+        let resp = request(
+            &shared,
+            serde_json::json!({"op": "find", "size": "12x"}),
+        );
+        assert_eq!(resp["ok"], false, "{resp}");
+        assert_eq!(resp["error"]["code"], "bad_args", "{resp}");
+        assert_eq!(resp["error"]["arg"], "size", "{resp}");
+    }
+
+    #[test]
+    fn client_requests_omit_empty_glob_groups() {
+        let shared = test_shared();
+        let mut find_args = FindArgs::default();
+        find_args.name.push("*.bin".to_string());
+        find_args.type_ = Some("f".to_string());
+        let resp = request(&shared, find_request(&[], &[], &find_args, 100));
+        assert_eq!(resp["ok"], true, "{resp}");
+        assert_eq!(resp["hits"][0], r"\Dev\src\small.bin", "{resp}");
+
+        let resp = request(
+            &shared,
+            find_request(&[], &["*.rs".to_string()], &FindArgs::default(), 100),
+        );
+        assert_eq!(resp["ok"], true, "{resp}");
+        assert_eq!(resp["hits"][0], r"\Dev\src\main.rs", "{resp}");
+    }
 }

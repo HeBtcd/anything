@@ -1,4 +1,5 @@
 pub mod extract;
+pub mod find;
 pub mod fold;
 pub mod index;
 pub mod intern;

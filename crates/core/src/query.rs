@@ -1,4 +1,5 @@
-use crate::index::{Index, NodeFlags};
+use crate::find::{fnmatch_path, FindPredicates, MtimeSpec, SizeSpec};
+use crate::index::{Index, Node, NodeFlags};
 use ignore::overrides::{Override, OverrideBuilder};
 use std::path::Path;
 
@@ -169,7 +170,9 @@ pub struct Query {
     pub path_prefix: Option<Vec<u16>>,
     pub size_min: Option<u64>,
     pub size_max: Option<u64>,
+    pub size_match: Option<SizeSpec>,
     pub modified_since: Option<i64>,
+    pub mtime_match: Option<MtimeSpec>,
     pub files: bool,
     pub dirs: bool,
 }
@@ -192,6 +195,35 @@ fn contains_subslice(hay: &[u16], needle: &[u16]) -> bool {
         return false;
     }
     hay.windows(needle.len()).any(|w| w == needle)
+}
+
+fn metadata_matches(q: &Query, node: &Node) -> bool {
+    if let Some(min) = q.size_min {
+        if node.size < min {
+            return false;
+        }
+    }
+    if let Some(max) = q.size_max {
+        if node.size > max {
+            return false;
+        }
+    }
+    if let Some(size) = q.size_match {
+        if !size.matches(node.size) {
+            return false;
+        }
+    }
+    if let Some(since) = q.modified_since {
+        if node.modified < since {
+            return false;
+        }
+    }
+    if let Some(mtime) = q.mtime_match {
+        if !mtime.matches(node.modified) {
+            return false;
+        }
+    }
+    true
 }
 
 impl Index {
@@ -217,20 +249,8 @@ impl Index {
             if !is_dir && !q.files {
                 continue;
             }
-            if let Some(min) = q.size_min {
-                if node.size < min {
-                    continue;
-                }
-            }
-            if let Some(max) = q.size_max {
-                if node.size > max {
-                    continue;
-                }
-            }
-            if let Some(since) = q.modified_since {
-                if node.modified < since {
-                    continue;
-                }
+            if !metadata_matches(q, node) {
+                continue;
             }
             let links = self.links_of(slot);
             if links.is_empty() {
@@ -395,20 +415,8 @@ impl Index {
                 if !is_dir && !q.files {
                     continue;
                 }
-                if let Some(min) = q.size_min {
-                    if node.size < min {
-                        continue;
-                    }
-                }
-                if let Some(max) = q.size_max {
-                    if node.size > max {
-                        continue;
-                    }
-                }
-                if let Some(since) = q.modified_since {
-                    if node.modified < since {
-                        continue;
-                    }
+                if !metadata_matches(q, node) {
+                    continue;
                 }
                 if node.parent == crate::index::NO_LINK {
                     continue;
@@ -540,24 +548,91 @@ impl Index {
         ascii_fastpath: bool,
         limit: usize,
     ) -> Result<(Vec<Hit>, usize), String> {
-        let compiled = compile_override(globs, iglobs)?;
+        self.find_with_predicates(
+            globs,
+            iglobs,
+            &FindPredicates::default(),
+            q,
+            upcase,
+            ascii_fastpath,
+            limit,
+        )
+    }
+
+    pub fn find_with_predicates(
+        &self,
+        globs: &[String],
+        iglobs: &[String],
+        predicates: &FindPredicates,
+        q: &Query,
+        upcase: &(dyn Fn(&[u16]) -> Vec<u16> + Sync),
+        ascii_fastpath: bool,
+        limit: usize,
+    ) -> Result<(Vec<Hit>, usize), String> {
+        if globs.is_empty() && iglobs.is_empty() && predicates.is_empty() {
+            return Err("at least one glob pattern or find predicate is required".to_string());
+        }
+        let compiled = if globs.is_empty() && iglobs.is_empty() {
+            None
+        } else {
+            Some(compile_override(globs, iglobs)?)
+        };
         let mut effective_q = q.clone();
         effective_q.path_prefix = None;
-        if effective_q.name_substring.is_none() {
-            if let NamePrefilter::Substring(literal) = &compiled.prefilter {
+        match predicates.file_type {
+            Some(crate::find::FindType::File) => effective_q.dirs = false,
+            Some(crate::find::FindType::Directory) => effective_q.files = false,
+            None => {}
+        }
+        if let Some(size) = predicates.size {
+            effective_q.size_match = Some(size);
+        }
+        if let Some(mtime) = predicates.mtime {
+            effective_q.mtime_match = Some(mtime);
+        }
+        if let Some(compiled) = &compiled {
+            if effective_q.name_substring.is_none() {
+                if let NamePrefilter::Substring(literal) = &compiled.prefilter {
+                    effective_q.name_substring =
+                        Some(upcase(&literal.encode_utf16().collect::<Vec<_>>()));
+                }
+            }
+            if effective_q.exts.is_none() {
+                if let NamePrefilter::Extension(ext) = &compiled.prefilter {
+                    effective_q.exts = Some(vec![upcase(&ext.encode_utf16().collect::<Vec<_>>())]);
+                }
+            }
+        }
+        if effective_q.exts.is_none() {
+            if let Some(ext) = predicates
+                .names
+                .iter()
+                .filter_map(|pattern| pattern.ascii_extension_suffix())
+                .max_by_key(|ext| ext.len())
+            {
+                effective_q.exts = Some(vec![upcase(&ext.encode_utf16().collect::<Vec<_>>())]);
+            }
+        }
+        if effective_q.name_substring.is_none() && effective_q.exts.is_none() {
+            if let Some(literal) = predicates
+                .names
+                .iter()
+                .filter_map(|pattern| pattern.longest_ascii_literal())
+                .max_by_key(|literal| literal.len())
+            {
                 effective_q.name_substring =
                     Some(upcase(&literal.encode_utf16().collect::<Vec<_>>()));
             }
         }
-        if effective_q.exts.is_none() {
-            if let NamePrefilter::Extension(ext) = &compiled.prefilter {
-                effective_q.exts = Some(vec![upcase(&ext.encode_utf16().collect::<Vec<_>>())]);
-            }
-        }
-        let needs_glob_filter = !compiled.matcher.is_empty();
-        let needs_path_filter = needs_glob_filter || q.path_prefix.is_some();
+        let needs_glob_filter = compiled
+            .as_ref()
+            .map(|compiled| !compiled.matcher.is_empty())
+            .unwrap_or(false);
+        let needs_find_filter = predicates.needs_path_filter();
+        let needs_path_filter = needs_glob_filter || needs_find_filter || q.path_prefix.is_some();
         let path_filter = |path: &str, is_dir: bool| {
             if needs_glob_filter {
+                let compiled = compiled.as_ref().expect("glob filter without matcher");
                 let candidate = volume_relative_path(path);
                 if compiled.negative_count > 0 && has_ignored_parent(&compiled.matcher, candidate) {
                     return false;
@@ -571,6 +646,12 @@ impl Index {
                     compiled.positive_count == 0
                 };
                 if !included {
+                    return false;
+                }
+            }
+            if needs_find_filter {
+                let candidate = fnmatch_path(path);
+                if !predicates.matches_path(&candidate) {
                     return false;
                 }
             }

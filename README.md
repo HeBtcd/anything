@@ -21,13 +21,13 @@ Live NTFS volume access (`scan`, `daemon`, `install`, and `find` without a runni
 
 | Command | Behavior |
 | --- | --- |
-| `anything find <pattern> [--vol <vol=C>] [--ext <ext>...] [--path <prefix>] [--max-results <n=500>] [--max-bytes <n=8192>] [--json]` | Queries the running daemon over loopback TCP when no `--ext`/`--path` filter is passed; otherwise scans the NTFS volume directly and folds paths |
+| `anything find [pattern...] [-g/--glob <glob>...] [--iglob <glob>...] [--name <fnmatch>...] [--iname <fnmatch>...] [--path <fnmatch>...] [--ipath <fnmatch>...] [--type f|d] [--size <spec>] [--mtime <spec>] [--maxdepth <n>] [--vol <vol=C>] [--ext <ext>...] [--prefix <prefix>] [--max-results <n=500>] [--max-bytes <n=8192>] [--json]` | Queries the running daemon over loopback TCP when no `--ext`/`--prefix` filter is passed; otherwise scans the NTFS volume directly and folds paths. Positional patterns are ripgrep-style `--iglob` globs; `glob`/`iglob` use ripgrep override semantics. GNU find predicates use fnmatch semantics and compose conjunctively |
 | `anything scan [--vol <vol=C>]` | Scans an NTFS volume MFT and prints JSON scan counters and watermark |
 | `anything daemon [--vol <vol=C>]` | Scans `--vol`, tails its USN journal, and serves loopback TCP JSON requests (`find`, `checkpoint`, `since`, `ping`) using state in `%LOCALAPPDATA%/anything/daemon-<vol>.json` |
 | `anything install` | Self-elevates if needed and registers `anything-daemon-<vol>` scheduled tasks (`onlogon`, highest runlevel) running `anythingd.exe --vol <vol>` for fixed NTFS volumes |
 | `anything checkpoint [--vol <vol=C>]` | Queries daemon watermark, `health`, and `skipped` count |
 | `anything since <usn> [--vol <vol=C>]` | Queries merged semantic filesystem events (`created`, `modified`, `deleted`, `renamed`) since `<usn>` |
-| `anything await <pattern> [--vol <vol=C>] [--timeout <secs=300>]` | Polls the daemon until `<pattern>` matches or `--timeout` expires |
+| `anything await [pattern...] [-g/--glob <glob>...] [--iglob <glob>...] [--vol <vol=C>] [--timeout <secs=300>]` | Polls the daemon until the ripgrep-style glob selection matches or `--timeout` expires |
 | `anything bench-index [--files <n=20000>] [--fanout <n=100>] [--needle <str=needle>] [--iterations <n=30>]` | Builds a deterministic synthetic index, cross-checks `find` vs `find_fast`, and prints JSON latency percentiles |
 | `anythingd [--vol <vol=C>]` | Background Windows-subsystem daemon binary |
 
@@ -37,7 +37,7 @@ Live NTFS volume access (`scan`, `daemon`, `install`, and `find` without a runni
 
 | Tool | Arguments |
 | --- | --- |
-| `find` | `pattern` (required string), `volume` (string, default `"C"`), `limit` (integer >= 1, default `100`) |
+| `find` | ripgrep groups (`pattern`/`case_sensitive`, or `glob`/`iglob`) or GNU find predicates (`name`, `iname`, `path`, `ipath`, `type`, `size`, `mtime`, `maxdepth`), plus `volume` (string, default `"C"`) and `limit` (integer >= 1, default `100`) |
 | `checkpoint` | `volume` (string, default `"C"`) |
 | `since` | `usn` (required integer), `volume` (string, default `"C"`) |
 

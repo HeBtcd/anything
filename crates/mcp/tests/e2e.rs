@@ -57,6 +57,17 @@ fn stdio_json_rpc_initialize_list_and_error_path_are_black_box_clean() {
     assert!(tools[0]["inputSchema"]["properties"]["case_sensitive"].is_object());
     assert!(tools[0]["inputSchema"]["properties"]["glob"].is_object());
     assert!(tools[0]["inputSchema"]["properties"]["iglob"].is_object());
+    for key in ["name", "iname", "path", "ipath", "type", "size", "mtime", "maxdepth"] {
+        assert!(
+            tools[0]["inputSchema"]["properties"][key].is_object(),
+            "missing find predicate schema for {key}"
+        );
+    }
+    let path_description = tools[0]["inputSchema"]["properties"]["path"]["description"]
+        .as_str()
+        .expect("path description");
+    assert!(path_description.contains("fnmatch"));
+    assert!(path_description.contains("'*' and '?' can cross '/'"));
     assert_eq!(frames[2]["result"]["isError"], true);
     let text = frames[2]["result"]["content"][0]["text"]
         .as_str()
@@ -99,7 +110,7 @@ fn tool_argument_errors_are_machine_parseable_json() {
             &frames[0],
             "find",
             "pattern",
-            "string or array of strings; or glob/iglob groups",
+            "string or array of strings; glob/iglob groups; or GNU find predicates",
         ),
         (&frames[1], "since", "usn", "integer"),
     ];
