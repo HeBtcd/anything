@@ -98,7 +98,10 @@ fn write_scanning_state(volspec: &str) {
         let state = serde_json::json!({
             "pid": std::process::id(),
         });
-        let _ = std::fs::write(&sf, serde_json::to_string_pretty(&state).unwrap_or_default());
+        let _ = std::fs::write(
+            &sf,
+            serde_json::to_string_pretty(&state).unwrap_or_default(),
+        );
     }
 }
 
@@ -203,28 +206,101 @@ fn handle_request(line: &str, shared: &Arc<Shared>) -> String {
     }
     match req.get("op").and_then(|o| o.as_str()) {
         Some("find") => {
-            let pattern = req.get("pattern").and_then(|p| p.as_str()).unwrap_or("");
+            fn parse_globs(req: &serde_json::Value, key: &str) -> Result<Option<Vec<String>>, ()> {
+                match req.get(key) {
+                    None | Some(serde_json::Value::Null) => Ok(None),
+                    Some(serde_json::Value::String(s)) => Ok(Some(vec![s.clone()])),
+                    Some(serde_json::Value::Array(items))
+                        if !items.is_empty() && items.iter().all(|i| i.is_string()) =>
+                    {
+                        Ok(Some(
+                            items
+                                .iter()
+                                .map(|i| i.as_str().unwrap().to_string())
+                                .collect(),
+                        ))
+                    }
+                    _ => Err(()),
+                }
+            }
+            let bad_patterns = || {
+                err_json_with(
+                    "bad_args",
+                    serde_json::json!({
+                        "op": "find",
+                        "arg": "pattern",
+                        "expected": "string or array of strings; or glob/iglob groups",
+                    }),
+                )
+            };
+            let pattern = match parse_globs(&req, "pattern") {
+                Ok(v) => v,
+                Err(()) => return bad_patterns(),
+            };
+            let group_g = match parse_globs(&req, "glob") {
+                Ok(v) => v,
+                Err(()) => return bad_patterns(),
+            };
+            let group_i = match parse_globs(&req, "iglob") {
+                Ok(v) => v,
+                Err(()) => return bad_patterns(),
+            };
+            let grouped = group_g.is_some() || group_i.is_some();
+            if grouped && pattern.is_some() {
+                return err_json_with(
+                    "bad_args",
+                    serde_json::json!({
+                        "op": "find",
+                        "arg": "pattern",
+                        "expected": "pattern/case_sensitive cannot be combined with glob/iglob",
+                    }),
+                );
+            }
+            let case_insensitive = !req
+                .get("case_sensitive")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let (globs, iglobs) = if grouped {
+                (group_g.unwrap_or_default(), group_i.unwrap_or_default())
+            } else if let Some(patterns) = pattern {
+                if case_insensitive {
+                    (Vec::new(), patterns)
+                } else {
+                    (patterns, Vec::new())
+                }
+            } else {
+                return bad_patterns();
+            };
             let limit = req.get("limit").and_then(|l| l.as_u64()).unwrap_or(100) as usize;
             let ix = shared.index.read().unwrap();
             let upcase = |u: &[u16]| shared.upcase.upcase_units(u);
-            let sub: Vec<u16> = pattern
-                .encode_utf16()
-                .map(|u| {
-                    if u >= 'a' as u16 && u <= 'z' as u16 {
-                        u - 32
-                    } else {
-                        u
-                    }
-                })
-                .collect();
             let q = Query {
-                name_substring: if pattern.is_empty() { None } else { Some(sub) },
                 files: true,
                 dirs: true,
                 ..Default::default()
             };
             let t0 = std::time::Instant::now();
-            let (hits, total) = ix.find_fast(&q, &upcase, shared.ascii_fastpath, limit);
+            let (hits, total) = match ix.find_override(
+                &globs,
+                &iglobs,
+                &q,
+                &upcase,
+                shared.ascii_fastpath,
+                limit,
+            ) {
+                Ok(result) => result,
+                Err(detail) => {
+                    return err_json_with(
+                        "bad_args",
+                        serde_json::json!({
+                            "op": "find",
+                            "arg": "pattern",
+                            "expected": "ripgrep --iglob patterns",
+                            "detail": detail,
+                        }),
+                    );
+                }
+            };
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let usn = *shared.usn.read().unwrap();
             let health = *shared.health.read().unwrap();
@@ -257,7 +333,10 @@ fn handle_request(line: &str, shared: &Arc<Shared>) -> String {
 
 fn handle_since(req: &serde_json::Value, shared: &Arc<Shared>) -> String {
     let Some(from_usn) = req.get("usn").and_then(|u| u.as_i64()) else {
-        return err_json_with("bad_args", serde_json::json!({"op": "since", "arg": "usn", "expected": "integer"}));
+        return err_json_with(
+            "bad_args",
+            serde_json::json!({"op": "since", "arg": "usn", "expected": "integer"}),
+        );
     };
     let volspec = req.get("vol").and_then(|v| v.as_str()).unwrap_or("C");
     let vol = match anything_ntfs_io::Volume::open(volspec) {
@@ -434,15 +513,17 @@ pub fn call_daemon(
     mut req: serde_json::Value,
 ) -> std::result::Result<serde_json::Value, &'static str> {
     let sf = state_file(volspec).map_err(|_| "state_path")?;
-    let state: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(sf).map_err(|_| "state_read")?,
-    )
-    .map_err(|_| "state_parse")?;
+    let state: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(sf).map_err(|_| "state_read")?)
+            .map_err(|_| "state_parse")?;
     let port = state
         .get("port")
         .and_then(|p| p.as_u64())
         .ok_or("state_incomplete")? as u16;
-    let token = state.get("token").and_then(|t| t.as_str()).ok_or("state_incomplete")?;
+    let token = state
+        .get("token")
+        .and_then(|t| t.as_str())
+        .ok_or("state_incomplete")?;
     req.as_object_mut()
         .ok_or("bad_request")?
         .insert("token".to_string(), serde_json::json!(token));
@@ -460,11 +541,17 @@ pub fn call_daemon(
 
 pub fn query_daemon(
     volspec: &str,
-    pattern: &str,
+    globs: &[String],
+    iglobs: &[String],
     limit: usize,
 ) -> std::result::Result<serde_json::Value, &'static str> {
     call_daemon(
         volspec,
-        serde_json::json!({"op": "find", "pattern": pattern, "limit": limit}),
+        serde_json::json!({
+            "op": "find",
+            "glob": globs,
+            "iglob": iglobs,
+            "limit": limit,
+        }),
     )
 }

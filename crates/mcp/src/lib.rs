@@ -80,6 +80,6 @@ pub fn initialize_result(server_name: &str, version: &str) -> Value {
         "protocolVersion": PROTOCOL_VERSION,
         "capabilities": {"tools": {"listChanged": false}},
         "serverInfo": {"name": server_name, "version": version},
-        "instructions": "Filename/index search over a live NTFS index. Prefer these tools over recursive directory scans. health other than \"ready\" means results may be stale."
+        "instructions": "Filename/index search over a live NTFS index. Prefer these tools over recursive directory scans. find.pattern is one rg --iglob pattern or an ordered array of them; for exact rg semantics use glob (rg -g) and iglob (rg --iglob) groups instead, where the iglob group always wins on conflict. Use '/' separators; '\\' escapes metacharacters. Later entries override earlier ones. A leading '!' excludes. '*.rs' and 'SKILL.md' match basenames at any depth; 'Dev/src/**/*.rs' matches paths. Set case_sensitive:true for rg -g behavior. health other than \"ready\" means results may be stale."
     })
 }

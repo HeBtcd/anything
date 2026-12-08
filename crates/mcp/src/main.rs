@@ -137,14 +137,26 @@ fn tools_list() -> Value {
         "tools": [
             {
                 "name": "find",
+                "description": "Find files and directories in the live NTFS index.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "pattern": {"type": "string"},
+                        "pattern": {
+                            "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}, "minItems": 1}],
+                            "description": "One or more ripgrep --iglob patterns. Match volume-relative paths with '/' separators; '\\' is the escape character, not a separator. Later array entries override earlier ones. Without '/', match the basename at any depth. A leading '/' anchors at the volume root. A trailing '/' matches directories only. Prefix with '!' to exclude. Examples: '*.rs', '**/SKILL.md', 'Dev/src/**/Cargo.toml', ['*.rs', '!target/**']."
+                        },
+                        "case_sensitive": {"type": "boolean", "default": false, "description": "false matches like rg --iglob; true matches like rg -g"},
+                        "glob": {
+                            "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}, "minItems": 1}],
+                            "description": "Case-sensitive globs, exactly like repeatable rg -g. Cannot be combined with pattern. Use with iglob for mixed queries: rg applies all -g globs first, then all --iglob globs, so the iglob group always wins on conflict."
+                        },
+                        "iglob": {
+                            "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}, "minItems": 1}],
+                            "description": "Case-insensitive globs, exactly like repeatable rg --iglob. Higher precedence than glob. Example: {glob: '*.rs', iglob: '!x.rs'} matches like rg -g '*.rs' --iglob '!x.rs'."
+                        },
                         "volume": {"type": "string", "default": "C"},
                         "limit": {"type": "integer", "minimum": 1, "default": 100}
                     },
-                    "required": ["pattern"]
                 }
             },
             {
@@ -179,13 +191,72 @@ fn call_tool(id: &Value, params: &Value) -> String {
         None => "C",
         Some(v) => match v.as_str() {
             Some(s) => s,
-            None => return tool_result_error(id, &json!({"error": "bad_args", "tool": name, "arg": "volume", "expected": "string"}).to_string()),
+            None => return tool_result_error(
+                id,
+                &json!({"error": "bad_args", "tool": name, "arg": "volume", "expected": "string"})
+                    .to_string(),
+            ),
         },
     };
     let request = match name {
         "find" => {
-            let Some(pattern) = args.get("pattern").and_then(|p| p.as_str()) else {
-                return tool_result_error(id, &json!({"error": "bad_args", "tool": "find", "arg": "pattern", "expected": "string"}).to_string());
+            fn opt_globs(args: &Value, key: &str) -> Result<Option<Vec<String>>, ()> {
+                match args.get(key) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(Value::String(s)) => Ok(Some(vec![s.clone()])),
+                    Some(Value::Array(items))
+                        if !items.is_empty() && items.iter().all(|item| item.is_string()) =>
+                    {
+                        Ok(Some(
+                            items
+                                .iter()
+                                .map(|i| i.as_str().unwrap().to_string())
+                                .collect(),
+                        ))
+                    }
+                    _ => Err(()),
+                }
+            }
+            let bad = |arg: &str, expected: &str| {
+                tool_result_error(
+                    id,
+                    &json!({"error": "bad_args", "tool": "find", "arg": arg, "expected": expected})
+                        .to_string(),
+                )
+            };
+            let pattern = match opt_globs(&args, "pattern") {
+                Ok(v) => v,
+                Err(()) => return bad("pattern", "string or array of strings"),
+            };
+            let group_g = match opt_globs(&args, "glob") {
+                Ok(v) => v,
+                Err(()) => return bad("glob", "string or array of strings"),
+            };
+            let group_i = match opt_globs(&args, "iglob") {
+                Ok(v) => v,
+                Err(()) => return bad("iglob", "string or array of strings"),
+            };
+            let grouped = group_g.is_some() || group_i.is_some();
+            if grouped && pattern.is_some() {
+                return bad("pattern", "cannot be combined with glob/iglob");
+            }
+            if !grouped && pattern.is_none() {
+                return bad(
+                    "pattern",
+                    "string or array of strings; or glob/iglob groups",
+                );
+            }
+            let case_sensitive = match args.get("case_sensitive") {
+                None => false,
+                Some(value) => match value.as_bool() {
+                    Some(value) => value,
+                    None => {
+                        return tool_result_error(
+                            id,
+                            &json!({"error": "bad_args", "tool": "find", "arg": "case_sensitive", "expected": "boolean"}).to_string(),
+                        );
+                    }
+                },
             };
             let limit = match args.get("limit") {
                 None => 100,
@@ -194,7 +265,18 @@ fn call_tool(id: &Value, params: &Value) -> String {
                     None => return tool_result_error(id, &json!({"error": "bad_args", "tool": "find", "arg": "limit", "expected": "integer>=1"}).to_string()),
                 },
             };
-            json!({"op": "find", "pattern": pattern, "limit": limit})
+            if grouped {
+                let mut req = json!({"op": "find", "limit": limit});
+                if let Some(g) = group_g {
+                    req["glob"] = json!(g);
+                }
+                if let Some(i) = group_i {
+                    req["iglob"] = json!(i);
+                }
+                req
+            } else {
+                json!({"op": "find", "pattern": pattern.unwrap(), "case_sensitive": case_sensitive, "limit": limit})
+            }
         }
         "checkpoint" => json!({"op": "checkpoint"}),
         "since" => {
@@ -203,7 +285,12 @@ fn call_tool(id: &Value, params: &Value) -> String {
             };
             json!({"op": "since", "usn": usn, "vol": volume})
         }
-        _ => return tool_result_error(id, &json!({"error": "unknown_tool", "tool": name}).to_string()),
+        _ => {
+            return tool_result_error(
+                id,
+                &json!({"error": "unknown_tool", "tool": name}).to_string(),
+            )
+        }
     };
     match call_daemon(volume, request) {
         Ok(response) => {

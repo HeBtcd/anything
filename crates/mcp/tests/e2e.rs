@@ -45,11 +45,24 @@ fn stdio_json_rpc_initialize_list_and_error_path_are_black_box_clean() {
         .filter_map(|tool| tool["name"].as_str())
         .collect();
     assert_eq!(names, ["find", "checkpoint", "since"]);
+    let instructions = frames[0]["result"]["instructions"]
+        .as_str()
+        .expect("instructions");
+    assert!(instructions.contains("rg --iglob"));
+    let pattern_description = tools[0]["inputSchema"]["properties"]["pattern"]["description"]
+        .as_str()
+        .expect("pattern description");
+    assert!(pattern_description.contains("**/SKILL.md"));
+    assert!(pattern_description.contains("!target/**"));
+    assert!(tools[0]["inputSchema"]["properties"]["case_sensitive"].is_object());
+    assert!(tools[0]["inputSchema"]["properties"]["glob"].is_object());
+    assert!(tools[0]["inputSchema"]["properties"]["iglob"].is_object());
     assert_eq!(frames[2]["result"]["isError"], true);
     let text = frames[2]["result"]["content"][0]["text"]
         .as_str()
         .expect("error text");
-    let payload: Value = serde_json::from_str(text).expect("tool errors must be machine-parseable JSON");
+    let payload: Value =
+        serde_json::from_str(text).expect("tool errors must be machine-parseable JSON");
     assert_eq!(payload["error"], "unknown_tool");
     assert_eq!(payload["tool"], "unknown");
 }
@@ -82,7 +95,12 @@ fn tool_argument_errors_are_machine_parseable_json() {
         .map(|line| serde_json::from_str(line).expect("frame"))
         .collect();
     let cases = [
-        (&frames[0], "find", "pattern", "string"),
+        (
+            &frames[0],
+            "find",
+            "pattern",
+            "string or array of strings; or glob/iglob groups",
+        ),
         (&frames[1], "since", "usn", "integer"),
     ];
     for (frame, tool, arg, expected) in cases {

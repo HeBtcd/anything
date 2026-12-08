@@ -78,7 +78,7 @@ fn name_postings_track_shared_names_renames_and_deletes() {
         ),
     );
 
-    assert_eq!(count_both(&ix, "shared"), (1, 1));
+    assert_eq!(count_both(&ix, "shared"), (2, 2));
     assert!(ix.apply_event(&event(1, 8, 6, "shared.txt", EventKind::RenameOld)));
     assert_eq!(count_both(&ix, "shared"), (1, 1));
     assert!(ix.apply_event(&event(2, 8, 7, "shared.txt", EventKind::RenameOld)));

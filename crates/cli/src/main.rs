@@ -17,7 +17,12 @@ struct Args {
 #[derive(Subcommand)]
 enum Cmd {
     Find {
-        pattern: String,
+        #[arg(num_args = 0.., help = "convenience patterns, like rg --iglob (or -g with --case-sensitive)")]
+        pattern: Vec<String>,
+        #[arg(short = 'g', long, help = "case-sensitive glob, repeatable, like rg -g")]
+        glob: Vec<String>,
+        #[arg(long, help = "case-insensitive glob, repeatable, like rg --iglob; wins over -g")]
+        iglob: Vec<String>,
         #[arg(long, default_value = "C")]
         vol: String,
         #[arg(long)]
@@ -30,6 +35,8 @@ enum Cmd {
         max_bytes: usize,
         #[arg(long)]
         json: bool,
+        #[arg(long)]
+        case_sensitive: bool,
     },
     Scan {
         #[arg(long, default_value = "C")]
@@ -55,11 +62,18 @@ enum Cmd {
         vol: String,
     },
     Await {
-        pattern: String,
+        #[arg(num_args = 0.., help = "convenience patterns, like rg --iglob (or -g with --case-sensitive)")]
+        pattern: Vec<String>,
+        #[arg(short = 'g', long, help = "case-sensitive glob, repeatable, like rg -g")]
+        glob: Vec<String>,
+        #[arg(long, help = "case-insensitive glob, repeatable, like rg --iglob; wins over -g")]
+        iglob: Vec<String>,
         #[arg(long, default_value = "C")]
         vol: String,
         #[arg(long, default_value_t = 300)]
         timeout: u64,
+        #[arg(long)]
+        case_sensitive: bool,
     },
     BenchIndex {
         #[arg(long, default_value_t = 20_000)]
@@ -234,6 +248,27 @@ fn err_exit(payload: serde_json::Value) -> ! {
     std::process::exit(2);
 }
 
+fn compose_groups(
+    positional: &[String],
+    glob: &[String],
+    iglob: &[String],
+    case_sensitive: bool,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let mut globs: Vec<String> = Vec::new();
+    let mut iglobs: Vec<String> = Vec::new();
+    if case_sensitive {
+        globs.extend(positional.iter().cloned());
+    } else {
+        iglobs.extend(positional.iter().cloned());
+    }
+    globs.extend(glob.iter().cloned());
+    iglobs.extend(iglob.iter().cloned());
+    if globs.is_empty() && iglobs.is_empty() {
+        err_exit(serde_json::json!({"error": "bad_args", "arg": "pattern", "expected": "at least one positional pattern, -g/--glob, or --iglob"}));
+    }
+    Ok((globs, iglobs))
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
     match args.cmd {
@@ -302,12 +337,16 @@ fn main() -> Result<()> {
         }
         Cmd::Await {
             pattern,
+            glob,
+            iglob,
             vol,
             timeout,
+            case_sensitive,
         } => {
+            let (globs, iglobs) = compose_groups(&pattern, &glob, &iglob, case_sensitive)?;
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
             loop {
-                if let Ok(resp) = daemon::query_daemon(&vol, &pattern, 5) {
+                if let Ok(resp) = daemon::query_daemon(&vol, &globs, &iglobs, 5) {
                     if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) {
                         let total = resp
                             .get("total_matches")
@@ -341,15 +380,19 @@ fn main() -> Result<()> {
         }
         Cmd::Find {
             pattern,
+            glob,
+            iglob,
             vol,
             ext,
             path,
             max_results,
             max_bytes,
             json,
+            case_sensitive,
         } => {
+            let (globs, iglobs) = compose_groups(&pattern, &glob, &iglob, case_sensitive)?;
             if ext.is_empty() && path.is_none() {
-                match daemon::query_daemon(&vol, &pattern, max_results) {
+                match daemon::query_daemon(&vol, &globs, &iglobs, max_results) {
                     Ok(resp) if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
                         if json {
                             println!("{}", serde_json::to_string(&resp)?);
@@ -386,10 +429,11 @@ fn main() -> Result<()> {
             let index = scan.index;
             let up = scan.upcase;
             let upcase = |units: &[u16]| up.upcase_units(units);
+            let test: Vec<u16> = (b'a'..=b'z').map(|c| c as u16).collect();
+            let folded = upcase(&test);
+            let ascii_fastpath = folded.iter().zip(b'A'..=b'Z').all(|(f, c)| *f == c as u16);
 
-            let pattern_up = upcase(&pattern.encode_utf16().collect::<Vec<_>>());
             let q = Query {
-                name_substring: Some(pattern_up),
                 exts: if ext.is_empty() {
                     None
                 } else {
@@ -407,7 +451,9 @@ fn main() -> Result<()> {
                 ..Default::default()
             };
             let t0 = std::time::Instant::now();
-            let (hits, total) = index.find(&q, &upcase, max_results);
+            let (hits, total) = index
+                .find_override(&globs, &iglobs, &q, &upcase, ascii_fastpath, max_results)
+                .map_err(|e| anyhow::anyhow!(e))?;
             let query_el = t0.elapsed();
 
             let paths: Vec<String> = hits.iter().map(|h| h.path.clone()).collect();

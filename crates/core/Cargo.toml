@@ -10,3 +10,4 @@ name = "anything_core"
 serde.workspace = true
 anything-ntfs-parse = { path = "../ntfs-parse" }
 anything-ntfs-io = { path = "../ntfs-io" }
+ignore.workspace = true
