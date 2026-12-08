@@ -118,6 +118,7 @@ pub struct Index {
     usn_overrides: std::collections::HashMap<u32, i64>,
     name_first_slot: Vec<u32>,
     name_extra_slots: std::collections::HashMap<u32, Vec<u32>>,
+    children: std::collections::HashMap<u32, Vec<u32>>,
 }
 
 impl Index {
@@ -131,7 +132,53 @@ impl Index {
             usn_overrides: std::collections::HashMap::new(),
             name_first_slot: Vec::new(),
             name_extra_slots: std::collections::HashMap::new(),
+            children: std::collections::HashMap::new(),
         }
+    }
+
+    fn children_add(&mut self, parent: u32, slot: u32) {
+        let list = self.children.entry(parent).or_default();
+        if !list.contains(&slot) {
+            list.push(slot);
+        }
+    }
+
+    fn children_remove(&mut self, parent: u32, slot: u32) {
+        if let Some(list) = self.children.get_mut(&parent) {
+            if let Some(pos) = list.iter().position(|&s| s == slot) {
+                list.swap_remove(pos);
+            }
+            if list.is_empty() {
+                self.children.remove(&parent);
+            }
+        }
+    }
+
+    /// Enumerate root and all descendant slots by following child links.
+    /// NTFS does not allow directory hard links, so the only possible cycle
+    /// is the volume root self-link; the visited bitset guards regardless.
+    pub fn subtree_slots(&self, root: usize) -> Vec<usize> {
+        let mut out = Vec::new();
+        if root >= self.nodes.len() {
+            return out;
+        }
+        let mut seen = vec![0u64; self.nodes.len() / 64 + 1];
+        let mut stack = vec![root];
+        while let Some(slot) = stack.pop() {
+            let bit = 1u64 << (slot % 64);
+            let word = &mut seen[slot / 64];
+            if *word & bit != 0 {
+                continue;
+            }
+            *word |= bit;
+            out.push(slot);
+            if let Some(list) = self.children.get(&(slot as u32)) {
+                for &child in list {
+                    stack.push(child as usize);
+                }
+            }
+        }
+        out
     }
 
     pub fn reparse_tag_of(&self, slot: usize) -> u32 {
@@ -303,6 +350,7 @@ impl Index {
         let old_links = self.links_of(slot);
         for link in old_links {
             self.unindex_link_name(slot, link.name);
+            self.children_remove(link.parent, slot as u32);
         }
         let seq = frn_seq(frn);
         let mut links: Vec<Link> = Vec::new();
@@ -361,6 +409,7 @@ impl Index {
         }
         for link in &links {
             self.index_link_name(slot, link.name);
+            self.children_add(link.parent, slot as u32);
         }
     }
 
@@ -451,6 +500,7 @@ impl Index {
         let old_links = self.links_of(slot);
         for link in old_links {
             self.unindex_link_name(slot, link.name);
+            self.children_remove(link.parent, slot as u32);
         }
         self.nodes[slot] = Node::default();
         self.extra_links.remove(&(slot as u32));
@@ -463,6 +513,7 @@ impl Index {
             node.parent = link.parent;
             node.name = link.name;
             self.index_link_name(slot, link.name);
+            self.children_add(link.parent, slot as u32);
             return;
         }
         if node.parent == link.parent && node.name == link.name {
@@ -480,6 +531,7 @@ impl Index {
                 .insert(slot as u32, vec![link].into_boxed_slice());
         }
         self.index_link_name(slot, link.name);
+        self.children_add(link.parent, slot as u32);
     }
 
     fn remove_link(&mut self, slot: usize, parent: u32, name: u32) {
@@ -527,8 +579,12 @@ impl Index {
                 self.extra_links.insert(slot as u32, v.into_boxed_slice());
             }
         }
-        if !self.links_of(slot).iter().any(|link| link.name == name) {
+        let remaining = self.links_of(slot);
+        if !remaining.iter().any(|link| link.name == name) {
             self.unindex_link_name(slot, name);
+        }
+        if !remaining.iter().any(|link| link.parent == parent) {
+            self.children_remove(parent, slot as u32);
         }
     }
 

@@ -588,46 +588,59 @@ impl Index {
         pre_path_filter: Option<&(dyn Fn(usize, usize) -> bool + Sync)>,
     ) -> (Vec<Hit>, usize) {
         let need_names = q.name_substring.is_some() || q.exts.is_some();
-        let ascii_needle_bits = if ascii_fastpath && q.exts.is_none() {
-            q.name_substring
-                .as_ref()
-                .and_then(|sub| self.names.match_bitset_ascii_needle(sub))
-        } else {
-            None
-        };
-        let bits = if let Some(b) = ascii_needle_bits {
-            b
-        } else if need_names {
-            let sub = q.name_substring.clone();
-            let exts = q.exts.clone();
-            self.names
-                .match_bitset(upcase, ascii_fastpath, &move |uname| {
-                    if let Some(sub) = &sub {
-                        if !contains_subslice(uname, sub) {
-                            return false;
-                        }
-                    }
-                    if let Some(exts) = &exts {
-                        let ok = exts.iter().any(|ext| {
-                            uname.len() > ext.len()
-                                && uname[uname.len() - ext.len()..] == ext[..]
-                                && uname[uname.len() - ext.len() - 1] == '.' as u16
-                        });
-                        if !ok {
-                            return false;
-                        }
-                    }
-                    true
-                })
-        } else {
-            vec![]
-        };
-        let name_matches = |nid: u32| -> bool {
-            !need_names || (bits[(nid / 64) as usize] >> (nid % 64)) & 1 == 1
-        };
-
         let nodes = self.nodes_slice();
-        let scan_input: Vec<usize> = if need_names {
+        // Subtree enumeration beats name postings whenever explicit roots
+        // constrain the scope: the postings list spans the whole volume,
+        // while the in-loop name check is cheap per visited slot.
+        let enumerated_roots = root_slots;
+        let mut bits: Vec<u64> = Vec::new();
+        let build_bits = |bits: &mut Vec<u64>| {
+            let ascii_needle_bits = if ascii_fastpath && q.exts.is_none() {
+                q.name_substring
+                    .as_ref()
+                    .and_then(|sub| self.names.match_bitset_ascii_needle(sub))
+            } else {
+                None
+            };
+            *bits = if let Some(b) = ascii_needle_bits {
+                b
+            } else {
+                let sub = q.name_substring.clone();
+                let exts = q.exts.clone();
+                self.names
+                    .match_bitset(upcase, ascii_fastpath, &move |uname| {
+                        if let Some(sub) = &sub {
+                            if !contains_subslice(uname, sub) {
+                                return false;
+                            }
+                        }
+                        if let Some(exts) = &exts {
+                            let ok = exts.iter().any(|ext| {
+                                uname.len() > ext.len()
+                                    && uname[uname.len() - ext.len()..] == ext[..]
+                                    && uname[uname.len() - ext.len() - 1] == '.' as u16
+                            });
+                            if !ok {
+                                return false;
+                            }
+                        }
+                        true
+                    })
+            };
+        };
+        let scan_input: Vec<usize> = if let Some(roots) = enumerated_roots {
+            let mut out = Vec::new();
+            for &root in roots {
+                out.extend(self.subtree_slots(root));
+            }
+            out.sort_unstable();
+            out.dedup();
+            if need_names && out.len() > 100_000 {
+                build_bits(&mut bits);
+            }
+            out
+        } else if need_names {
+            build_bits(&mut bits);
             let mut slots = Vec::new();
             for (word_index, word) in bits.iter().enumerate() {
                 let mut remaining = *word;
@@ -644,6 +657,34 @@ impl Index {
         } else {
             (0..nodes.len()).collect()
         };
+        let name_matches = |nid: u32| -> bool {
+            if !need_names {
+                return true;
+            }
+            if !bits.is_empty() {
+                return (bits[(nid / 64) as usize] >> (nid % 64)) & 1 == 1;
+            }
+            let mut raw = Vec::new();
+            self.names.write_units(nid, &mut raw);
+            let uname = upcase(&raw);
+            if let Some(sub) = &q.name_substring {
+                if !contains_subslice(&uname, sub) {
+                    return false;
+                }
+            }
+            if let Some(exts) = &q.exts {
+                let ok = exts.iter().any(|ext| {
+                    uname.len() > ext.len()
+                        && uname[uname.len() - ext.len()..] == ext[..]
+                        && uname[uname.len() - ext.len() - 1] == '.' as u16
+                });
+                if !ok {
+                    return false;
+                }
+            }
+            true
+        };
+
         let nthreads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
