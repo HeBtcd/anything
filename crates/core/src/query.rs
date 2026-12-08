@@ -587,6 +587,8 @@ impl Index {
         root_slots: Option<&[usize]>,
         pre_path_filter: Option<&(dyn Fn(usize, usize) -> bool + Sync)>,
     ) -> (Vec<Hit>, usize) {
+        let phase_timing = std::env::var_os("ANYTHING_PHASE_TIMING").is_some();
+        let t0 = std::time::Instant::now();
         let need_names = q.name_substring.is_some() || q.exts.is_some();
         let nodes = self.nodes_slice();
         // Subtree enumeration beats name postings whenever explicit roots
@@ -859,6 +861,8 @@ impl Index {
             (total, matched)
         };
 
+        let t1 = std::time::Instant::now();
+        let scan_input_len = scan_input.len();
         let (mut total, matched) = if nthreads <= 1 || scan_input.len() < 200_000 {
             scan_slots(&scan_input)
         } else {
@@ -891,6 +895,7 @@ impl Index {
             (total, matched)
         };
 
+        let t2 = std::time::Instant::now();
         // Hits are emitted in scan order, not sorted by path. Neither GNU
         // find nor rg sort their output - both emit traversal order - and the
         // scan order here is deterministic: subtree enumeration is a fixed
@@ -942,9 +947,14 @@ impl Index {
                     let mat = &materialize;
                     let total_shared = &total_shared;
                     handles.push(s.spawn(move || {
-                        let mut dropped = 0usize;
-                        let out = mat(chunk, &mut dropped);
-                        *total_shared.lock().unwrap() += dropped;
+                        // `materialize` decrements the counter once per
+                        // failed entry. Seeding with the chunk length keeps
+                        // the usize arithmetic wrap-free; the drops are the
+                        // seed minus what survives.
+                        let seed = chunk.len();
+                        let mut counter = seed;
+                        let out = mat(chunk, &mut counter);
+                        *total_shared.lock().unwrap() += seed - counter;
                         out
                     }));
                 }
@@ -958,6 +968,16 @@ impl Index {
             }
         } else {
             hits = materialize(&matched, &mut total);
+        }
+        if phase_timing {
+            eprintln!(
+                "phases: input={:?} scan={:?} materialize={:?} | scan_input_len={} matched={}",
+                t1 - t0,
+                t2 - t1,
+                t0.elapsed() - (t2 - t0),
+                scan_input_len,
+                hits.len()
+            );
         }
         (hits, total)
     }

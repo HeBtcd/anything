@@ -439,6 +439,86 @@ fn resolve_roots(
     (volume.unwrap_or_else(|| "C".to_string()), roots)
 }
 
+/// Zero-allocation presentation: writes the exact bytes `presented_hit`
+/// would produce directly into `buf`. The allocating version stays for the
+/// rare JSON path; this one serves the hot print loop.
+fn presented_hit_into(
+    mode: SearchMode,
+    volume: &str,
+    roots: &[SearchRoot],
+    path: &str,
+    buf: &mut Vec<u8>,
+) {
+    // Separator transforms replicate the allocating path exactly: canonical
+    // `\` in the relative part becomes `/` first, then rg mode rewrites
+    // every `/` in the joined presentation to `\`. Net effect per mode:
+    // find: `\` -> `/` in relative, display untouched; rg: all `\`.
+    fn write_relative(buf: &mut Vec<u8>, s: &str, rg: bool) {
+        if rg {
+            buf.extend_from_slice(s.as_bytes());
+        } else {
+            for &b in s.as_bytes() {
+                buf.push(if b == b'\\' { b'/' } else { b });
+            }
+        }
+    }
+    fn write_display(buf: &mut Vec<u8>, s: &str, rg: bool) {
+        if rg {
+            for &b in s.as_bytes() {
+                buf.push(if b == b'/' { b'\\' } else { b });
+            }
+        } else {
+            buf.extend_from_slice(s.as_bytes());
+        }
+    }
+    let rg = mode == SearchMode::Rg;
+    for root in roots {
+        let canonical = if root.canonical.len() > 1 {
+            root.canonical.trim_end_matches('\\')
+        } else {
+            root.canonical.as_str()
+        };
+        let relative: Option<&str> = if canonical == "\\" {
+            if path == "\\" || path == "\\." {
+                Some("")
+            } else {
+                Some(path.trim_start_matches('\\'))
+            }
+        } else if path == canonical {
+            Some("")
+        } else if root.is_dir {
+            let bytes = path.as_bytes();
+            if path.starts_with(canonical)
+                && bytes.len() > canonical.len()
+                && bytes[canonical.len()] == b'\\'
+            {
+                Some(&path[canonical.len() + 1..])
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let Some(relative) = relative else { continue };
+        let display = root.display.as_str();
+        write_display(buf, display, rg);
+        if !relative.is_empty() {
+            if !display.is_empty() && !display.ends_with('/') {
+                buf.push(if rg { b'\\' } else { b'/' });
+            }
+            write_relative(buf, relative, rg);
+        }
+        return;
+    }
+    buf.extend_from_slice(volume.as_bytes());
+    buf.push(b':');
+    if path == "\\" || path == "\\." {
+        buf.push(b'\\');
+    } else {
+        buf.extend_from_slice(path.as_bytes());
+    }
+}
+
 fn presented_hit(mode: SearchMode, volume: &str, roots: &[SearchRoot], path: &str) -> String {
     for root in roots {
         if let Some(hit) = match_search_root(path, root) {
@@ -462,14 +542,16 @@ fn print_daemon_response(
     if json {
         // Structured output is the rare path; the plain CLI path below is
         // the hot one and never materializes parallel hit arrays.
-        let mut presented = Vec::with_capacity(resp.hits.len());
-        let mut os_hits = Vec::with_capacity(resp.hits.len());
-        for path in &resp.hits {
+        let mut presented = Vec::with_capacity(resp.hit_count());
+        let mut os_hits = Vec::with_capacity(resp.hit_count());
+        let mut volume_hits = Vec::with_capacity(resp.hit_count());
+        for path in resp.hits() {
+            volume_hits.push(serde_json::json!(path));
             presented.push(serde_json::json!(presented_hit(mode, volume, roots, path)));
             os_hits.push(serde_json::json!(windows_absolute_path(volume, path)));
         }
         let mut meta = resp.meta.clone();
-        meta["volume_hits"] = serde_json::json!(resp.hits);
+        meta["volume_hits"] = serde_json::json!(volume_hits);
         meta["hits"] = serde_json::json!(presented);
         meta["os_hits"] = serde_json::json!(os_hits);
         println!(
@@ -486,11 +568,17 @@ fn print_daemon_response(
             resp.get("health").and_then(|t| t.as_str()).unwrap_or("?"),
         );
         use std::io::Write as _;
-        let stdout = std::io::stdout();
-        let mut out = std::io::BufWriter::new(stdout.lock());
-        for path in &resp.hits {
-            let _ = writeln!(out, "{}", presented_hit(mode, volume, roots, path));
+        // One output buffer, one write: per-hit allocation and per-line
+        // format machinery dominated print cost on large enumerations.
+        let mut buf: Vec<u8> = Vec::with_capacity(resp.hit_count() * 48);
+        for path in resp.hits() {
+            presented_hit_into(mode, volume, roots, path, &mut buf);
+            buf.push(b'\n');
         }
+        let stdout = std::io::stdout();
+        let mut out = stdout.lock();
+        let _ = out.write_all(&buf);
+        let _ = out.flush();
     }
 }
 
@@ -509,6 +597,8 @@ fn run_scoped_search(
     if mode == SearchMode::Rg {
         effective_find_args.type_ = Some("f".to_string());
     }
+    let cli_timing = std::env::var_os("ANYTHING_CLI_TIMING").is_some();
+    let tc0 = std::time::Instant::now();
     match daemon::query_daemon_scoped(
         volume,
         globs,
@@ -519,7 +609,15 @@ fn run_scoped_search(
         mode == SearchMode::Rg,
     ) {
         Ok(resp) if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
+            let tc1 = std::time::Instant::now();
             print_daemon_response(resp, mode, volume, roots, json);
+            if cli_timing {
+                eprintln!(
+                    "cli: daemon_call={:?} print={:?}",
+                    tc1 - tc0,
+                    tc1.elapsed()
+                );
+            }
             return Ok(());
         }
         Ok(resp) => {

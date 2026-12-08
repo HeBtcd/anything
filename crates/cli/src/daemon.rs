@@ -290,8 +290,12 @@ fn serve_conn(stream: TcpStream, shared: Arc<Shared>) -> Result<()> {
     while reader.read_line(&mut line)? > 0 {
         let resp = handle_request(&line, &shared);
         line.clear();
+        let wt = std::time::Instant::now();
         writer.write_all(&resp)?;
         writer.flush()?;
+        if std::env::var_os("ANYTHING_PHASE_TIMING").is_some() && resp.len() > 1_000_000 {
+            eprintln!("daemon: write_all={:?}", wt.elapsed());
+        }
     }
     Ok(())
 }
@@ -527,10 +531,15 @@ fn handle_request(line: &str, shared: &Arc<Shared>) -> Vec<u8> {
             // per-hit JSON string construction or parsing. `hits_bytes` is
             // the exact byte length of the block because the connection is
             // kept alive for further requests.
-            let mut blob = Vec::new();
+            let tblob = std::time::Instant::now();
+            let mut blob = Vec::with_capacity(hits.len() * 64 + 64);
             for hit in &hits {
                 blob.extend_from_slice(hit.path.as_bytes());
                 blob.push(0);
+            }
+            let blob_ms = tblob.elapsed();
+            if std::env::var_os("ANYTHING_PHASE_TIMING").is_some() {
+                eprintln!("daemon: blob_build={:?}", blob_ms);
             }
             let meta = serde_json::json!({
                 "ok": true,
@@ -541,7 +550,9 @@ fn handle_request(line: &str, shared: &Arc<Shared>) -> Vec<u8> {
                 "query_ms": elapsed_ms,
             })
             .to_string();
-            let mut out = meta.into_bytes();
+            let meta_bytes = meta.into_bytes();
+            let mut out = Vec::with_capacity(meta_bytes.len() + 1 + blob.len());
+            out.extend_from_slice(&meta_bytes);
             out.push(b'\n');
             out.extend_from_slice(&blob);
             return out;
@@ -745,12 +756,40 @@ fn os_error_fields(e: &anything_ntfs_io::Error) -> serde_json::Value {
 /// serde JSON tree on either side of the wire.
 pub struct DaemonResponse {
     pub meta: serde_json::Value,
-    pub hits: Vec<String>,
+    /// Raw NUL-delimited hit bytes exactly as received off the wire.
+    blob: Vec<u8>,
+    /// (start, len) of each hit within `blob`.
+    spans: Vec<(u32, u32)>,
 }
 
 impl DaemonResponse {
     pub fn get(&self, key: &str) -> Option<&serde_json::Value> {
         self.meta.get(key)
+    }
+
+    pub fn hit_count(&self) -> usize {
+        self.spans.len()
+    }
+
+    pub fn hit_bytes(&self, i: usize) -> &[u8] {
+        let (start, len) = self.spans[i];
+        &self.blob[start as usize..(start + len) as usize]
+    }
+
+    pub fn hit(&self, i: usize) -> &str {
+        let bytes = self.hit_bytes(i);
+        debug_assert!(std::str::from_utf8(bytes).is_ok());
+        // Every hit originates as a Rust `String` inside the daemon - the
+        // interner stores names as valid UTF-8 by Rust's own type invariant -
+        // and NUL cannot appear inside a UTF-8 multibyte sequence, so each
+        // NUL-delimited piece reproduces one of those original strings
+        // exactly. The unchecked conversion restates that invariant; the
+        // debug assertion above validates it in debug builds.
+        unsafe { std::str::from_utf8_unchecked(bytes) }
+    }
+
+    pub fn hits(&self) -> impl Iterator<Item = &str> {
+        (0..self.spans.len()).map(move |i| self.hit(i))
     }
 }
 
@@ -787,18 +826,27 @@ pub fn call_daemon(
         .get("hits_bytes")
         .and_then(|h| h.as_u64())
         .unwrap_or(0) as usize;
-    let mut hits = Vec::new();
+    let mut blob = Vec::new();
+    let mut spans = Vec::new();
     if hits_bytes > 0 {
         use std::io::Read as _;
-        let mut blob = vec![0u8; hits_bytes];
+        let tr = std::time::Instant::now();
+        blob = vec![0u8; hits_bytes];
         reader.read_exact(&mut blob).map_err(|_| "read")?;
-        hits = blob
-            .split(|b| *b == 0)
-            .filter(|piece| !piece.is_empty())
-            .map(|piece| String::from_utf8_lossy(piece).into_owned())
-            .collect();
+        if std::env::var_os("ANYTHING_CLI_TIMING").is_some() {
+            eprintln!("cli: blob_read={:?} bytes={}", tr.elapsed(), hits_bytes);
+        }
+        let mut start = 0usize;
+        for (i, b) in blob.iter().enumerate() {
+            if *b == 0 && i > start {
+                spans.push((start as u32, (i - start) as u32));
+            }
+            if *b == 0 {
+                start = i + 1;
+            }
+        }
     }
-    Ok(DaemonResponse { meta, hits })
+    Ok(DaemonResponse { meta, blob, spans })
 }
 
 pub fn query_daemon(
