@@ -868,33 +868,40 @@ impl Index {
             (total, matched)
         };
 
-        let mut hits: Vec<(Vec<u16>, Hit)> = vec![];
+        // Hits are emitted in scan order, not sorted by path. Neither GNU
+        // find nor rg sort their output - both emit traversal order - and the
+        // scan order here is deterministic: subtree enumeration is a fixed
+        // DFS, postings expansion is sorted-and-deduped, and the parallel
+        // scan concatenates fixed chunks in order. Sorting cost one upcased
+        // key allocation per hit plus O(n log n) comparisons over long shared
+        // prefixes, and it was the dominant cost of large enumerations.
+        let mut hits: Vec<Hit> = Vec::with_capacity(matched.len().min(limit));
+        let mut dir_cache: std::collections::HashMap<usize, Option<String>> =
+            std::collections::HashMap::new();
         for (slot, link_idx) in matched {
             let node = &self.nodes_slice()[slot];
-            if let Some(path) = self.path_of(slot, link_idx) {
-                hits.push((
-                    upcase(&path.encode_utf16().collect::<Vec<_>>()),
-                    Hit {
-                        frn: (slot as u64) | ((node.sequence as u64) << 48),
-                        slot,
-                        path,
-                        size: node.size,
-                        modified: node.modified,
-                        is_dir: node.flags.contains(NodeFlags::IS_DIR),
-                        meta_stale: node.flags.contains(NodeFlags::META_STALE),
-                    },
-                ));
+            if let Some(path) = self.path_of_memo(slot, link_idx, &mut dir_cache) {
+                if let Some(prefix) = &q.path_prefix {
+                    let upath = upcase(&path.encode_utf16().collect::<Vec<u16>>());
+                    if upath.len() < prefix.len() || upath[..prefix.len()] != prefix[..] {
+                        total -= 1;
+                        continue;
+                    }
+                }
+                hits.push(Hit {
+                    frn: (slot as u64) | ((node.sequence as u64) << 48),
+                    slot,
+                    path,
+                    size: node.size,
+                    modified: node.modified,
+                    is_dir: node.flags.contains(NodeFlags::IS_DIR),
+                    meta_stale: node.flags.contains(NodeFlags::META_STALE),
+                });
             } else {
                 total -= 1;
             }
         }
-        if let Some(prefix) = &q.path_prefix {
-            hits.retain(|(upath, _)| {
-                upath.len() >= prefix.len() && upath[..prefix.len()] == prefix[..]
-            });
-        }
-        hits.sort_by(|a, b| a.0.cmp(&b.0));
-        (hits.into_iter().map(|(_, h)| h).collect(), total)
+        (hits, total)
     }
 
     pub fn find_glob(

@@ -710,4 +710,78 @@ impl Index {
         }
         Some(out)
     }
+
+    /// Path of the directory `dir` itself, memoized across calls within one
+    /// query. Output is identical to the chain `path_of` would build for the
+    /// directory's own first link, minus the leaf component: the volume root
+    /// and chain-terminal ancestors contribute the empty string, so joining
+    /// `dir_path(parent) + '\' + leaf_name` reproduces `path_of` exactly.
+    /// Broken chains cache `None`, matching `path_of`'s failure semantics —
+    /// failure is invariant along a chain, so caching it is sound.
+    pub fn dir_path_memo(
+        &self,
+        dir: usize,
+        cache: &mut std::collections::HashMap<usize, Option<String>>,
+    ) -> Option<String> {
+        if let Some(cached) = cache.get(&dir) {
+            return cached.clone();
+        }
+        let mut chain: Vec<usize> = Vec::new();
+        let mut cur = dir;
+        let mut depth = 0usize;
+        let base: Option<String> = loop {
+            if let Some(cached) = cache.get(&cur) {
+                break cached.clone();
+            }
+            depth += 1;
+            if depth > 1024 || cur >= self.nodes.len() {
+                break None;
+            }
+            let node = &self.nodes[cur];
+            if !node.flags.contains(NodeFlags::IN_USE) {
+                break None;
+            }
+            let links = self.links_of(cur);
+            match links.first() {
+                None => break Some(String::new()),
+                Some(parent_link) if parent_link.parent as usize == cur => {
+                    break Some(String::new())
+                }
+                Some(parent_link) => {
+                    chain.push(cur);
+                    cur = parent_link.parent as usize;
+                }
+            }
+        };
+        let mut acc = base;
+        for &d in chain.iter().rev() {
+            let next = acc.take().and_then(|prefix| {
+                let links = self.links_of(d);
+                let name = self.names.get_string(links.first()?.name);
+                Some(format!("{}\\{}", prefix, name))
+            });
+            cache.insert(d, next.clone());
+            acc = next;
+        }
+        if chain.is_empty() {
+            cache.insert(dir, acc.clone());
+        }
+        acc
+    }
+
+    /// Memoized variant of `path_of`: identical output, but shared directory
+    /// prefixes are built once per query instead of once per hit. Hits in the
+    /// same directory cost one string join each rather than a full chain walk.
+    pub fn path_of_memo(
+        &self,
+        slot: usize,
+        link_idx: usize,
+        cache: &mut std::collections::HashMap<usize, Option<String>>,
+    ) -> Option<String> {
+        let links = self.links_of(slot);
+        let link = *links.get(link_idx).or(links.first())?;
+        let prefix = self.dir_path_memo(link.parent as usize, cache)?;
+        let leaf = self.names.get_string(link.name);
+        Some(format!("{}\\{}", prefix, leaf))
+    }
 }
