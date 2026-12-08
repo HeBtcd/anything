@@ -133,6 +133,30 @@ impl Interner {
         }
     }
 
+    /// Append the name as UTF-8 directly to `out`, with the same lossy
+    /// semantics as `String::from_utf16_lossy`. Compressed ASCII names -
+    /// the common case - are already valid UTF-8 bytes, so the conversion
+    /// is one memcpy instead of a per-character decode.
+    pub fn write_utf8_lossy(&self, id: u32, out: &mut Vec<u8>) {
+        let (s, lf) = self.spans[id as usize];
+        let len = (lf & !COMPRESSED) as usize;
+        let start = s as usize;
+        if lf & COMPRESSED != 0 {
+            let bytes = &self.buf[start..start + len];
+            if bytes.iter().all(|b| b.is_ascii()) {
+                out.extend_from_slice(bytes);
+                return;
+            }
+        }
+        let mut units: Vec<u16> = Vec::with_capacity(len);
+        self.write_units(id, &mut units);
+        let mut tmp = [0u8; 4];
+        for r in std::char::decode_utf16(units.iter().copied()) {
+            let c = r.unwrap_or(char::REPLACEMENT_CHARACTER);
+            out.extend_from_slice(c.encode_utf8(&mut tmp).as_bytes());
+        }
+    }
+
     pub fn eq_units(&self, id: u32, units: &[u16]) -> bool {
         self.stored_eq(id, units)
     }

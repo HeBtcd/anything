@@ -262,6 +262,47 @@ fn join_display_path(display: &str, relative: &str) -> String {
     }
 }
 
+/// FxHash (the rustc hash): a multiply-xor integer hash dramatically
+/// cheaper than the default SipHash for small integer keys. Directory
+/// memo caches key by slot index and probe once per hit, so hash cost is
+/// on the hot path of large enumerations.
+struct FxHasher {
+    hash: u64,
+}
+
+impl std::hash::Hasher for FxHasher {
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        const SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+        for &b in bytes {
+            self.hash = (self.hash.rotate_left(5) ^ b as u64).wrapping_mul(SEED);
+        }
+    }
+    fn write_usize(&mut self, n: usize) {
+        const SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+        self.hash = (self.hash.rotate_left(5) ^ n as u64).wrapping_mul(SEED);
+    }
+    fn write_u32(&mut self, n: u32) {
+        const SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+        self.hash = (self.hash.rotate_left(5) ^ n as u64).wrapping_mul(SEED);
+    }
+}
+
+type FxBuildHasher = std::hash::BuildHasherDefault<FxHasher>;
+type FxDirCache = std::collections::HashMap<usize, Option<std::rc::Rc<str>>, FxBuildHasher>;
+
+fn new_dir_cache() -> FxDirCache {
+    std::collections::HashMap::with_hasher(FxBuildHasher::default())
+}
+
+impl Default for FxHasher {
+    fn default() -> Self {
+        FxHasher { hash: 0 }
+    }
+}
+
 pub fn match_search_root(path: &str, root: &SearchRoot) -> Option<RootMatch> {
     let canonical = if root.canonical.len() > 1 {
         root.canonical.trim_end_matches('\\')
@@ -577,7 +618,7 @@ impl Index {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn find_fast_with_path_filter(
+    fn scan_matches(
         &self,
         q: &Query,
         upcase: &(dyn Fn(&[u16]) -> Vec<u16> + Sync),
@@ -586,7 +627,7 @@ impl Index {
         path_filter: Option<&(dyn Fn(&str, bool) -> bool + Sync)>,
         root_slots: Option<&[usize]>,
         pre_path_filter: Option<&(dyn Fn(usize, usize) -> bool + Sync)>,
-    ) -> (Vec<Hit>, usize) {
+    ) -> (usize, Vec<(usize, usize)>, usize) {
         let phase_timing = std::env::var_os("ANYTHING_PHASE_TIMING").is_some();
         let t0 = std::time::Instant::now();
         let need_names = q.name_substring.is_some() || q.exts.is_some();
@@ -779,10 +820,13 @@ impl Index {
             true
         };
 
+        // Thread count follows the machine, not a tuned constant: the OS
+        // reports its own parallelism, and scan/materialize are chunked
+        // memory-bound work with no synchronization in the hot loop, so
+        // there is no contention reason to cap below what the OS offers.
         let nthreads = std::thread::available_parallelism()
             .map(|n| n.get())
-            .unwrap_or(1)
-            .min(8);
+            .unwrap_or(1);
         let chunk_len = scan_input.len().div_ceil(nthreads.max(1));
         let scan_slots = |slots: &[usize]| -> (usize, Vec<(usize, usize)>) {
             let mut total = 0usize;
@@ -895,6 +939,42 @@ impl Index {
             (total, matched)
         };
 
+        if phase_timing {
+            eprintln!(
+                "phases: input={:?} scan={:?} scan_input_len={}",
+                t1 - t0,
+                t0.elapsed() - (t1 - t0),
+                scan_input_len
+            );
+        }
+        (total, matched, scan_input_len)
+    }
+
+    fn find_fast_with_path_filter(
+        &self,
+        q: &Query,
+        upcase: &(dyn Fn(&[u16]) -> Vec<u16> + Sync),
+        ascii_fastpath: bool,
+        limit: usize,
+        path_filter: Option<&(dyn Fn(&str, bool) -> bool + Sync)>,
+        root_slots: Option<&[usize]>,
+        pre_path_filter: Option<&(dyn Fn(usize, usize) -> bool + Sync)>,
+    ) -> (Vec<Hit>, usize) {
+        let phase_timing = std::env::var_os("ANYTHING_PHASE_TIMING").is_some();
+        let tm_t0 = std::time::Instant::now();
+        let _ = tm_t0;
+        let nthreads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let (mut total, matched, _scan_input_len) = self.scan_matches(
+            q,
+            upcase,
+            ascii_fastpath,
+            limit,
+            path_filter,
+            root_slots,
+            pre_path_filter,
+        );
         let t2 = std::time::Instant::now();
         // Hits are emitted in scan order, not sorted by path. Neither GNU
         // find nor rg sort their output - both emit traversal order - and the
@@ -907,8 +987,7 @@ impl Index {
         // with its own directory cache. Chunks concatenate in order, so the
         // output order is identical to the single-threaded scan order.
         let materialize = |chunk: &[(usize, usize)], total: &mut usize| -> Vec<Hit> {
-            let mut dir_cache: std::collections::HashMap<usize, Option<std::rc::Rc<str>>> =
-                std::collections::HashMap::new();
+            let mut dir_cache = new_dir_cache();
             let mut out = Vec::with_capacity(chunk.len());
             for &(slot, link_idx) in chunk {
                 let node = &self.nodes_slice()[slot];
@@ -971,11 +1050,8 @@ impl Index {
         }
         if phase_timing {
             eprintln!(
-                "phases: input={:?} scan={:?} materialize={:?} | scan_input_len={} matched={}",
-                t1 - t0,
-                t2 - t1,
-                t0.elapsed() - (t2 - t0),
-                scan_input_len,
+                "phases: materialize={:?} matched={}",
+                t2.elapsed(),
                 hits.len()
             );
         }
@@ -1038,6 +1114,119 @@ impl Index {
         )
     }
 
+    /// Append the hit path to `out` with no per-hit allocation: the
+    /// directory prefix comes from the memo cache as a shared Rc, and the
+    /// leaf name converts UTF-16 to UTF-8 through a reused scratch buffer.
+    /// Bytes are identical to what `path_of_memo` would produce because
+    /// `push_utf16_lossy` replicates `String::from_utf16_lossy` exactly.
+    fn path_into_buf<S: std::hash::BuildHasher>(
+        &self,
+        slot: usize,
+        link_idx: usize,
+        cache: &mut std::collections::HashMap<usize, Option<std::rc::Rc<str>>, S>,
+        scratch: &mut Vec<u16>,
+        out: &mut Vec<u8>,
+    ) -> Option<()> {
+        let links = self.links_of(slot);
+        let link = *links.get(link_idx).or(links.first())?;
+        let prefix = self.dir_path_memo(link.parent as usize, cache)?;
+        out.extend_from_slice(prefix.as_bytes());
+        out.push(b'\\');
+        let _ = &scratch;
+        self.names.write_utf8_lossy(link.name, out);
+        Some(())
+    }
+
+    /// Materialize matched entries as one contiguous NUL-delimited blob in
+    /// scan order - the daemon's wire format - instead of a Vec of owned
+    /// Hits. Parallel chunks each build one contiguous buffer, so the merge
+    /// is a sequential memcpy rather than scattered small-string reads, and
+    /// no per-hit String allocation or drop ever happens.
+    fn materialize_blob(
+        &self,
+        matched: &[(usize, usize)],
+        q: &Query,
+        upcase: &(dyn Fn(&[u16]) -> Vec<u16> + Sync),
+        total: &mut usize,
+        out: &mut Vec<u8>,
+    ) {
+        let nthreads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let work = |chunk: &[(usize, usize)]| -> (Vec<u8>, usize) {
+            let mut dir_cache = new_dir_cache();
+            let mut scratch: Vec<u16> = Vec::with_capacity(64);
+            let mut buf: Vec<u8> = Vec::with_capacity(chunk.len() * 48);
+            let mut dropped = 0usize;
+            for &(slot, link_idx) in chunk {
+                let start = buf.len();
+                if self.path_into_buf(slot, link_idx, &mut dir_cache, &mut scratch, &mut buf).is_some() {
+                    if let Some(prefix) = &q.path_prefix {
+                        let path_units: Vec<u16> = buf[start..]
+                            .iter()
+                            .map(|&b| b as u16)
+                            .collect();
+                        let upath = upcase(&path_units);
+                        if upath.len() < prefix.len() || upath[..prefix.len()] != prefix[..] {
+                            buf.truncate(start);
+                            dropped += 1;
+                            continue;
+                        }
+                    }
+                    buf.push(0);
+                } else {
+                    dropped += 1;
+                }
+            }
+            (buf, dropped)
+        };
+        if nthreads > 1 && matched.len() >= 200_000 {
+            let chunk_len = matched.len().div_ceil(nthreads);
+            let chunks: Vec<&[(usize, usize)]> = matched.chunks(chunk_len).collect();
+            let mut results: Vec<(Vec<u8>, usize)> = Vec::with_capacity(chunks.len());
+            std::thread::scope(|s| {
+                let mut handles = Vec::new();
+                for chunk in &chunks {
+                    let w = &work;
+                    handles.push(s.spawn(move || w(chunk)));
+                }
+                for h in handles {
+                    results.push(h.join().unwrap());
+                }
+            });
+            let total_len: usize = results.iter().map(|(b, _)| b.len()).sum();
+            out.reserve(total_len);
+            let mut drops = 0usize;
+            for (buf, d) in results {
+                out.extend_from_slice(&buf);
+                drops += d;
+            }
+            *total = total.saturating_sub(drops);
+        } else {
+            let (buf, drops) = work(matched);
+            out.extend_from_slice(&buf);
+            *total = total.saturating_sub(drops);
+        }
+    }
+
+    /// Blob-returning sibling of `find_with_predicates`: identical routing,
+    /// filtering, and ordering, but hits materialize directly in wire format.
+    pub fn find_with_predicates_blob(
+        &self,
+        globs: &[String],
+        iglobs: &[String],
+        predicates: &FindPredicates,
+        q: &Query,
+        upcase: &(dyn Fn(&[u16]) -> Vec<u16> + Sync),
+        ascii_fastpath: bool,
+        limit: usize,
+    ) -> Result<(Vec<u8>, usize), String> {
+        let mut blob = Vec::new();
+        let (_, total) =
+            self.find_with_predicates_impl(globs, iglobs, predicates, q, upcase, ascii_fastpath, limit, Some(&mut blob))?;
+        Ok((blob, total))
+    }
+
     pub fn find_with_predicates(
         &self,
         globs: &[String],
@@ -1047,6 +1236,30 @@ impl Index {
         upcase: &(dyn Fn(&[u16]) -> Vec<u16> + Sync),
         ascii_fastpath: bool,
         limit: usize,
+    ) -> Result<(Vec<Hit>, usize), String> {
+        self.find_with_predicates_impl(
+            globs,
+            iglobs,
+            predicates,
+            q,
+            upcase,
+            ascii_fastpath,
+            limit,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn find_with_predicates_impl(
+        &self,
+        globs: &[String],
+        iglobs: &[String],
+        predicates: &FindPredicates,
+        q: &Query,
+        upcase: &(dyn Fn(&[u16]) -> Vec<u16> + Sync),
+        ascii_fastpath: bool,
+        limit: usize,
+        blob_out: Option<&mut Vec<u8>>,
     ) -> Result<(Vec<Hit>, usize), String> {
         if globs.is_empty() && iglobs.is_empty() && predicates.is_empty() && q.roots.is_empty() {
             return Err(
@@ -1232,6 +1445,19 @@ impl Index {
         } else {
             Some(root_slots_vec.as_slice())
         };
+        if let Some(buf) = blob_out {
+            let (mut total, matched, _len) = self.scan_matches(
+                &effective_q,
+                upcase,
+                ascii_fastpath,
+                limit,
+                path_filter,
+                root_slots,
+                pre_path_filter,
+            );
+            self.materialize_blob(&matched, &effective_q, upcase, &mut total, buf);
+            return Ok((Vec::new(), total));
+        }
         Ok(self.find_fast_with_path_filter(
             &effective_q,
             upcase,

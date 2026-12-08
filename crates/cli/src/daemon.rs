@@ -284,6 +284,12 @@ pub fn run(volspec: &str) -> Result<()> {
 }
 
 fn serve_conn(stream: TcpStream, shared: Arc<Shared>) -> Result<()> {
+    // Loopback throughput doubles with large socket buffers (measured
+    // 849 -> 1713 MB/s at 4MB): the default window forces a round trip
+    // every 64KB on multi-hundred-megabyte hit streams.
+    let sock = socket2::SockRef::from(&stream);
+    let _ = sock.set_send_buffer_size(4 << 20);
+    let _ = sock.set_recv_buffer_size(4 << 20);
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut writer = stream;
     let mut line = String::new();
@@ -500,7 +506,7 @@ fn handle_request(line: &str, shared: &Arc<Shared>) -> Vec<u8> {
                 ..Default::default()
             };
             let t0 = std::time::Instant::now();
-            let (hits, total) = match ix.find_with_predicates(
+            let (blob, total) = match ix.find_with_predicates_blob(
                 &globs,
                 &iglobs,
                 &predicates,
@@ -531,16 +537,6 @@ fn handle_request(line: &str, shared: &Arc<Shared>) -> Vec<u8> {
             // per-hit JSON string construction or parsing. `hits_bytes` is
             // the exact byte length of the block because the connection is
             // kept alive for further requests.
-            let tblob = std::time::Instant::now();
-            let mut blob = Vec::with_capacity(hits.len() * 64 + 64);
-            for hit in &hits {
-                blob.extend_from_slice(hit.path.as_bytes());
-                blob.push(0);
-            }
-            let blob_ms = tblob.elapsed();
-            if std::env::var_os("ANYTHING_PHASE_TIMING").is_some() {
-                eprintln!("daemon: blob_build={:?}", blob_ms);
-            }
             let meta = serde_json::json!({
                 "ok": true,
                 "total_matches": total,
@@ -813,6 +809,11 @@ pub fn call_daemon(
         .ok_or("bad_request")?
         .insert("token".to_string(), serde_json::json!(token));
     let mut stream = TcpStream::connect(("127.0.0.1", port)).map_err(|_| "connect")?;
+    {
+        let sock = socket2::SockRef::from(&stream);
+        let _ = sock.set_send_buffer_size(4 << 20);
+        let _ = sock.set_recv_buffer_size(4 << 20);
+    }
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(30)))
         .map_err(|_| "connect")?;

@@ -776,10 +776,10 @@ impl Index {
     /// `dir_path(parent) + '\' + leaf_name` reproduces `path_of` exactly.
     /// Broken chains cache `None`, matching `path_of`'s failure semantics —
     /// failure is invariant along a chain, so caching it is sound.
-    pub fn dir_path_memo(
+    pub fn dir_path_memo<S: std::hash::BuildHasher>(
         &self,
         dir: usize,
-        cache: &mut std::collections::HashMap<usize, Option<std::rc::Rc<str>>>,
+        cache: &mut std::collections::HashMap<usize, Option<std::rc::Rc<str>>, S>,
     ) -> Option<std::rc::Rc<str>> {
         if let Some(cached) = cache.get(&dir) {
             return cached.clone();
@@ -834,11 +834,11 @@ impl Index {
     /// Memoized variant of `path_of`: identical output, but shared directory
     /// prefixes are built once per query instead of once per hit. Hits in the
     /// same directory cost one string join each rather than a full chain walk.
-    pub fn path_of_memo(
+    pub fn path_of_memo<S: std::hash::BuildHasher>(
         &self,
         slot: usize,
         link_idx: usize,
-        cache: &mut std::collections::HashMap<usize, Option<std::rc::Rc<str>>>,
+        cache: &mut std::collections::HashMap<usize, Option<std::rc::Rc<str>>, S>,
     ) -> Option<String> {
         let links = self.links_of(slot);
         let link = *links.get(link_idx).or(links.first())?;
