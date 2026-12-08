@@ -100,6 +100,23 @@ impl Interner {
         self.intern(&units)
     }
 
+    pub fn lookup(&self, units: &[u16]) -> Option<u32> {
+        if self.table.is_empty() {
+            return None;
+        }
+        let mut slot = (Self::hash_of(units) as usize) & self.mask;
+        loop {
+            let id = self.table[slot];
+            if id == EMPTY {
+                return None;
+            }
+            if self.stored_eq(id, units) {
+                return Some(id);
+            }
+            slot = (slot + 1) & self.mask;
+        }
+    }
+
     pub fn write_units(&self, id: u32, out: &mut Vec<u16>) {
         out.clear();
         let (s, lf) = self.spans[id as usize];

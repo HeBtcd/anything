@@ -44,20 +44,19 @@ fn stdio_json_rpc_initialize_list_and_error_path_are_black_box_clean() {
         .iter()
         .filter_map(|tool| tool["name"].as_str())
         .collect();
-    assert_eq!(names, ["find", "checkpoint", "since"]);
+    assert_eq!(names, ["find", "rg", "await", "checkpoint", "since"]);
     let instructions = frames[0]["result"]["instructions"]
         .as_str()
         .expect("instructions");
-    assert!(instructions.contains("rg --iglob"));
-    let pattern_description = tools[0]["inputSchema"]["properties"]["pattern"]["description"]
-        .as_str()
-        .expect("pattern description");
-    assert!(pattern_description.contains("**/SKILL.md"));
-    assert!(pattern_description.contains("!target/**"));
-    assert!(tools[0]["inputSchema"]["properties"]["case_sensitive"].is_object());
-    assert!(tools[0]["inputSchema"]["properties"]["glob"].is_object());
-    assert!(tools[0]["inputSchema"]["properties"]["iglob"].is_object());
-    for key in ["name", "iname", "path", "ipath", "type", "size", "mtime", "maxdepth"] {
+    assert!(instructions.contains("rg --files"));
+    assert!(instructions.contains("never content search"));
+    assert!(tools[0]["inputSchema"]["properties"]["roots"].is_object());
+    assert!(tools[0]["inputSchema"]["properties"]["cwd"].is_object());
+    assert!(tools[1]["inputSchema"]["properties"]["glob"].is_object());
+    assert!(tools[1]["inputSchema"]["properties"]["iglob"].is_object());
+    for key in [
+        "name", "iname", "path", "ipath", "type", "size", "mtime", "maxdepth",
+    ] {
         assert!(
             tools[0]["inputSchema"]["properties"][key].is_object(),
             "missing find predicate schema for {key}"
@@ -87,7 +86,7 @@ fn tool_argument_errors_are_machine_parseable_json() {
         .spawn()
         .expect("spawn anything-mcp");
     let input = concat!(
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"find\",\"arguments\":{}}}
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"find\",\"arguments\":{\"roots\":3}}}
 ",
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"since\",\"arguments\":{}}}
 "
@@ -109,8 +108,8 @@ fn tool_argument_errors_are_machine_parseable_json() {
         (
             &frames[0],
             "find",
-            "pattern",
-            "string or array of strings; glob/iglob groups; or GNU find predicates",
+            "roots",
+            "string or array of strings",
         ),
         (&frames[1], "since", "usn", "integer"),
     ];

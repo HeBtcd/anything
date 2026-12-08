@@ -118,8 +118,6 @@ pub struct DiffReport {
     pub mismatches: Vec<DiffMismatch>,
 }
 
-
-
 pub fn enable_backup_privileges() {
     if let Err(err) = enable_backup_privileges_inner() {
         eprintln!("oracle: warning: could not enable backup/restore privileges: {err}");

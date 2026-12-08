@@ -115,7 +115,7 @@ dependencies = [
 name = "anything-mcp"
 version = "0.1.0"
 dependencies = [
- "anyhow",
+ "anything-core",
  "serde",
  "serde_json",
  "windows-sys 0.59.0",

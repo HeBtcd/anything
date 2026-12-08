@@ -73,10 +73,8 @@ impl BootSector {
             .first()
             .ok_or(ParseError::InvalidSize)? as i8;
 
-        let file_record_size =
-            derive_ntfs_record_size(clusters_per_file_record, cluster_size)?;
-        let index_record_size =
-            derive_ntfs_record_size(clusters_per_index_record, cluster_size)?;
+        let file_record_size = derive_ntfs_record_size(clusters_per_file_record, cluster_size)?;
+        let index_record_size = derive_ntfs_record_size(clusters_per_index_record, cluster_size)?;
 
         let volume_serial_number = u64_at(input, 0x48)?;
         let boot_signature = u16_at(input, 0x1fe)?;
@@ -116,6 +114,5 @@ fn derive_ntfs_record_size(encoded: i8, cluster_size: u32) -> Result<u32> {
     if shift >= 32 {
         return Err(ParseError::InvalidSize);
     }
-    1u32.checked_shl(shift)
-        .ok_or(ParseError::InvalidSize)
+    1u32.checked_shl(shift).ok_or(ParseError::InvalidSize)
 }

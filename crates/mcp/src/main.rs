@@ -1,3 +1,5 @@
+use anything_core::query::SearchRoot;
+use anything_core::roots::{resolve_search_root, rewrite_rg_glob, windows_absolute_path};
 use anything_mcp::{
     error_frame, initialize_result, parse_line, result_frame, tool_result_error, tool_result_text,
     Incoming,
@@ -5,6 +7,7 @@ use anything_mcp::{
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
+use std::path::PathBuf;
 
 fn volume_key(vol: &str) -> String {
     vol.chars()
@@ -99,13 +102,6 @@ fn daemon_error(vol: &str, phase: &str) -> String {
     .to_string()
 }
 
-fn call_daemon(vol: &str, req: Value) -> Result<Value, String> {
-    match connect_daemon(vol, req.clone()) {
-        Ok(v) => Ok(v),
-        Err(phase) => Err(daemon_error(vol, &phase)),
-    }
-}
-
 fn connect_daemon(vol: &str, mut req: Value) -> Result<Value, String> {
     let path = state_file(vol).ok_or_else(|| "state_path".to_string())?;
     let text = std::fs::read_to_string(path).map_err(|_| "state_read".to_string())?;
@@ -132,51 +128,326 @@ fn connect_daemon(vol: &str, mut req: Value) -> Result<Value, String> {
     serde_json::from_str(&line).map_err(|_| "response_parse".to_string())
 }
 
+fn call_daemon(vol: &str, req: Value) -> Result<Value, String> {
+    match connect_daemon(vol, req.clone()) {
+        Ok(v) => Ok(v),
+        Err(phase) => Err(daemon_error(vol, &phase)),
+    }
+}
+
+fn bad_args(tool: &str, arg: &str, expected: &str) -> Value {
+    json!({"error": "bad_args", "tool": tool, "arg": arg, "expected": expected})
+}
+
+fn opt_strings(args: &Value, key: &str) -> Result<Option<Vec<String>>, ()> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(vec![s.clone()])),
+        Some(Value::Array(items)) if items.iter().all(|item| item.is_string()) => Ok(Some(
+            items
+                .iter()
+                .map(|item| item.as_str().unwrap().to_string())
+                .collect(),
+        )),
+        _ => Err(()),
+    }
+}
+
+fn opt_scalar(args: &Value, key: &str) -> Result<Option<String>, ()> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(Value::Number(n)) if n.is_u64() || n.is_i64() => Ok(Some(n.to_string())),
+        _ => Err(()),
+    }
+}
+
+fn opt_u64(args: &Value, key: &str, default: u64, minimum: u64) -> Result<u64, ()> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(value) => match value.as_u64().filter(|n| *n >= minimum) {
+            Some(n) => Ok(n),
+            None => Err(()),
+        },
+    }
+}
+
+fn normalize_volume(vol: &str) -> String {
+    vol.trim_end_matches([':', '\\', '/']).to_ascii_uppercase()
+}
+
+fn looks_absolute_windows_path(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        || text.starts_with('\\')
+        || text.starts_with('/')
+}
+
+struct PreparedRoots {
+    volume: String,
+    roots: Vec<SearchRoot>,
+    cwd: SearchRoot,
+    cwd_volume: String,
+}
+
+fn roots_json(roots: &[SearchRoot]) -> Value {
+    json!(roots
+        .iter()
+        .map(|root| json!({
+            "canonical": root.canonical,
+            "display": root.display,
+            "is_dir": root.is_dir,
+        }))
+        .collect::<Vec<_>>())
+}
+
+fn prepare_roots(args: &Value, tool: &str) -> Result<PreparedRoots, Value> {
+    let volume_arg = match opt_scalar(args, "volume") {
+        Ok(value) => value.map(|v| normalize_volume(&v)),
+        Err(()) => return Err(bad_args(tool, "volume", "string")),
+    };
+    let default_volume = volume_arg.clone().unwrap_or_else(|| "C".to_string());
+    let cwd_input = match opt_scalar(args, "cwd") {
+        Ok(value) => value,
+        Err(()) => return Err(bad_args(tool, "cwd", "absolute Windows path string")),
+    };
+    let cwd_resolved = if let Some(cwd) = cwd_input {
+        if !looks_absolute_windows_path(&cwd) {
+            return Err(bad_args(
+                tool,
+                "cwd",
+                "absolute Windows path; relative cwd is ambiguous for an MCP server",
+            ));
+        }
+        let process_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from(r"C:\"));
+        resolve_search_root(&cwd, &process_cwd)
+            .map_err(|detail| json!({"error": "bad_args", "tool": tool, "arg": "cwd", "expected": "existing absolute directory", "detail": detail}))?
+    } else {
+        let anchor = PathBuf::from(format!(r"{}:\", default_volume));
+        resolve_search_root("\\", &anchor)
+            .map_err(|detail| json!({"error": "bad_args", "tool": tool, "arg": "cwd", "expected": "existing volume root", "detail": detail}))?
+    };
+    if !cwd_resolved.is_dir {
+        return Err(bad_args(tool, "cwd", "existing directory"));
+    }
+    let cwd_host = PathBuf::from(windows_absolute_path(
+        &cwd_resolved.volume,
+        &cwd_resolved.canonical,
+    ));
+    let root_inputs = match opt_strings(args, "roots") {
+        Ok(values) => values,
+        Err(()) => return Err(bad_args(tool, "roots", "string or array of strings")),
+    };
+    let implicit = root_inputs.is_none();
+    let root_inputs = root_inputs.unwrap_or_else(|| vec![".".to_string()]);
+    if root_inputs.is_empty() {
+        return Err(bad_args(
+            tool,
+            "roots",
+            "non-empty string or array of strings",
+        ));
+    }
+    let mut selected_volume = volume_arg;
+    let mut roots = Vec::with_capacity(root_inputs.len());
+    for input in root_inputs {
+        let resolved = resolve_search_root(&input, &cwd_host).map_err(|detail| {
+            json!({"error": "bad_args", "tool": tool, "arg": "roots", "expected": "existing file or directory path", "detail": detail})
+        })?;
+        if let Some(volume) = &selected_volume {
+            if *volume != resolved.volume {
+                return Err(json!({
+                    "error": "bad_args",
+                    "tool": tool,
+                    "arg": "roots",
+                    "expected": "all roots on one indexed volume",
+                    "detail": format!("{} is on {} but {} was selected", input, resolved.volume, volume),
+                }));
+            }
+        } else {
+            selected_volume = Some(resolved.volume.clone());
+        }
+        roots.push(SearchRoot {
+            canonical: resolved.canonical,
+            display: if implicit {
+                ".".to_string()
+            } else {
+                resolved.display
+            },
+            is_dir: resolved.is_dir,
+        });
+    }
+    let volume = selected_volume.unwrap_or_else(|| cwd_resolved.volume.clone());
+    Ok(PreparedRoots {
+        volume,
+        roots,
+        cwd: SearchRoot {
+            canonical: cwd_resolved.canonical,
+            display: cwd_resolved.display,
+            is_dir: cwd_resolved.is_dir,
+        },
+        cwd_volume: cwd_resolved.volume,
+    })
+}
+
+fn put_find_predicates(args: &Value, req: &mut Value) -> Result<(), (&'static str, &'static str)> {
+    for key in ["name", "iname", "path", "ipath"] {
+        if let Some(values) =
+            opt_strings(args, key).map_err(|_| (key, "string or array of strings"))?
+        {
+            req[key] = json!(values);
+        }
+    }
+    for key in ["type", "size", "mtime"] {
+        if let Some(value) = opt_scalar(args, key).map_err(|_| (key, "string"))? {
+            req[key] = json!(value);
+        }
+    }
+    if let Some(value) = args.get("maxdepth") {
+        if value.is_null() {
+            return Ok(());
+        }
+        let Some(depth) = value.as_u64() else {
+            return Err(("maxdepth", "integer>=0"));
+        };
+        req["maxdepth"] = json!(depth);
+    }
+    Ok(())
+}
+
+fn rg_request(
+    args: &Value,
+    tool: &str,
+    require_glob: bool,
+) -> Result<(PreparedRoots, Value), Value> {
+    let prepared = prepare_roots(args, tool)?;
+    let glob = match opt_strings(args, "glob") {
+        Ok(value) => value.unwrap_or_default(),
+        Err(()) => return Err(bad_args(tool, "glob", "string or array of strings")),
+    };
+    let iglob = match opt_strings(args, "iglob") {
+        Ok(value) => value.unwrap_or_default(),
+        Err(()) => return Err(bad_args(tool, "iglob", "string or array of strings")),
+    };
+    if require_glob && glob.is_empty() && iglob.is_empty() {
+        return Err(bad_args(
+            tool,
+            "glob",
+            "at least one glob or iglob is required for await",
+        ));
+    }
+    let anchored = glob
+        .iter()
+        .chain(iglob.iter())
+        .any(|pattern| pattern.contains('/'));
+    if anchored && prepared.volume != prepared.cwd_volume {
+        return Err(json!({
+            "error": "bad_args",
+            "tool": tool,
+            "arg": "glob",
+            "expected": "anchored rg globs require cwd and search roots to be on the same indexed volume",
+        }));
+    }
+    let globs: Vec<String> = glob
+        .iter()
+        .map(|pattern| rewrite_rg_glob(pattern, &prepared.cwd.canonical))
+        .collect();
+    let iglobs: Vec<String> = iglob
+        .iter()
+        .map(|pattern| rewrite_rg_glob(pattern, &prepared.cwd.canonical))
+        .collect();
+    let mut req = json!({"op": "find", "roots": roots_json(&prepared.roots), "type": "f", "rg_filters": true});
+    if !globs.is_empty() {
+        req["glob"] = json!(globs);
+    }
+    if !iglobs.is_empty() {
+        req["iglob"] = json!(iglobs);
+    }
+    Ok((prepared, req))
+}
+
+fn transform_hits(mut response: Value, volume: &str) -> Value {
+    let canonical = response
+        .get("hits")
+        .and_then(|hits| hits.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let os_hits: Vec<Value> = canonical
+        .iter()
+        .filter_map(|hit| hit.as_str())
+        .map(|path| json!(windows_absolute_path(volume, path)))
+        .collect();
+    response["volume_hits"] = json!(canonical);
+    response["hits"] = json!(os_hits);
+    response
+}
+
+fn emit_response(id: &Value, response: Value, volume: Option<&str>) -> String {
+    let response = if let Some(volume) = volume {
+        transform_hits(response, volume)
+    } else {
+        response
+    };
+    let text = serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_string());
+    if response.get("ok") == Some(&json!(false)) {
+        tool_result_error(id, &text)
+    } else {
+        tool_result_text(id, &text, response)
+    }
+}
+
 fn tools_list() -> Value {
     json!({
         "tools": [
             {
                 "name": "find",
-                "description": "Find files and directories in the live NTFS index.",
+                "description": "GNU-find-style search of the live NTFS index. Roots default to '.' relative to cwd; maxdepth is relative to each root; -path matching uses GNU find's presented path. This is a filename/metadata index, not a content search.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "pattern": {
-                            "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}, "minItems": 1}],
-                            "description": "One or more ripgrep --iglob patterns. Match volume-relative paths with '/' separators; '\\' is the escape character, not a separator. Later array entries override earlier ones. Without '/', match the basename at any depth. A leading '/' anchors at the volume root. A trailing '/' matches directories only. Prefix with '!' to exclude. Examples: '*.rs', '**/SKILL.md', 'Dev/src/**/Cargo.toml', ['*.rs', '!target/**']."
-                        },
-                        "case_sensitive": {"type": "boolean", "default": false, "description": "false matches like rg --iglob; true matches like rg -g"},
-                        "glob": {
-                            "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}, "minItems": 1}],
-                            "description": "Case-sensitive globs, exactly like repeatable rg -g. Cannot be combined with pattern. Use with iglob for mixed queries: rg applies all -g globs first, then all --iglob globs, so the iglob group always wins on conflict."
-                        },
-                        "iglob": {
-                            "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}, "minItems": 1}],
-                            "description": "Case-insensitive globs, exactly like repeatable rg --iglob. Higher precedence than glob. Example: {glob: '*.rs', iglob: '!x.rs'} matches like rg -g '*.rs' --iglob '!x.rs'."
-                        },
-                        "name": {
-                            "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}, "minItems": 1}],
-                            "description": "GNU find -name fnmatch pattern applied to the basename. Repeatable; multiple patterns are ANDed. Unlike rg/gitignore globs: '*' and '?' can match '/', '{}' is literal, '**' has no recursive meaning, leading '!' is literal, and trailing '/' has no directory-only meaning."
-                        },
-                        "iname": {
-                            "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}, "minItems": 1}],
-                            "description": "Case-insensitive GNU find -iname fnmatch pattern. Same fnmatch language as name."
-                        },
-                        "path": {
-                            "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}, "minItems": 1}],
-                            "description": "GNU find -path fnmatch pattern applied to the volume-relative path with '/' separators and no leading slash. '*' and '?' can cross '/', '{}' is literal, and '**' is just two ordinary stars. Repeatable; multiple patterns are ANDed."
-                        },
-                        "ipath": {
-                            "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}, "minItems": 1}],
-                            "description": "Case-insensitive GNU find -ipath fnmatch pattern. Same path language as path."
-                        },
-                        "type": {"type": "string", "enum": ["f", "d"], "description": "GNU find -type. anything supports 'f' for files and 'd' for directories."},
-                        "size": {"type": "string", "description": "GNU find -size predicate: optional '+'/'-', number, optional unit c/w/b/k/M/G. Unitless and b mean 512-byte blocks; sizes are rounded up before comparison. Examples: '1M', '+512c', '-2'."},
-                        "mtime": {"type": "string", "description": "GNU find -mtime predicate: optional '+'/'-' and integer days. The age is truncated to whole 24-hour periods before comparison. Examples: '0', '+7', '-1'."},
-                        "maxdepth": {"type": "integer", "minimum": 0, "description": "GNU find -maxdepth analogue. The volume root is depth 0, immediate children are depth 1."},
-                        "volume": {"type": "string", "default": "C"},
+                        "cwd": {"type": "string", "description": "Absolute Windows working directory used to resolve relative roots. Defaults to the root of the selected volume because MCP servers have no reliable caller cwd."},
+                        "roots": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}], "default": ".", "description": "GNU find starting paths. Relative paths are resolved against cwd; absolute Windows paths such as C:\\repo or C:/repo are accepted. Defaults to '.'"},
+                        "name": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}], "description": "GNU find -name fnmatch pattern applied to the basename. Repeatable patterns are ANDed."},
+                        "iname": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}], "description": "Case-insensitive GNU find -iname fnmatch pattern."},
+                        "path": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}], "description": "GNU find -path fnmatch pattern applied to find's presented path. For root '.', use './src/*.rs'; for root 'src', use 'src/*.rs'. '*' and '?' can cross '/'; '**' has no recursive meaning."},
+                        "ipath": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}], "description": "Case-insensitive GNU find -ipath fnmatch pattern."},
+                        "type": {"type": "string", "enum": ["f", "d"], "description": "GNU find -type: f or d."},
+                        "size": {"type": "string", "description": "GNU find -size predicate such as 1M, +512c, or -2."},
+                        "mtime": {"type": "string", "description": "GNU find -mtime predicate such as 0, +7, or -1."},
+                        "maxdepth": {"type": "integer", "minimum": 0, "description": "GNU find -maxdepth relative to each starting root; the root itself is depth 0."},
+                        "volume": {"type": "string", "description": "Optional volume override. Normally inferred from cwd/roots."},
                         "limit": {"type": "integer", "minimum": 1, "default": 100}
-                    },
+                    }
+                }
+            },
+            {
+                "name": "rg",
+                "description": "ripgrep-style file listing over the live NTFS index. This emulates only 'rg --files': pass glob/iglob exactly as rg -g/--iglob. It never searches file contents and positional roots are paths, not regexes.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "cwd": {"type": "string", "description": "Absolute Windows working directory. rg slash-containing globs are anchored here exactly as they are anchored to rg's invocation cwd."},
+                        "roots": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}], "default": ".", "description": "rg search root paths. Defaults to '.' relative to cwd."},
+                        "glob": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}], "description": "Case-sensitive rg -g glob. Basename patterns match at any depth; slash-containing patterns are anchored to cwd; prefix ! excludes. Later entries override earlier entries."},
+                        "iglob": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}], "description": "Case-insensitive rg --iglob glob. The iglob group has higher precedence than glob, like ripgrep."},
+                        "volume": {"type": "string", "description": "Optional volume override. Normally inferred from cwd/roots."},
+                        "limit": {"type": "integer", "minimum": 1, "default": 100}
+                    }
+                }
+            },
+            {
+                "name": "await",
+                "description": "Wait until a file or directory matching rg --files-style glob/iglob exists in the live NTFS index, then return the matches. Times out with a structured error.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "cwd": {"type": "string"},
+                        "roots": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}], "default": "."},
+                        "glob": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]},
+                        "iglob": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]},
+                        "timeout": {"type": "integer", "minimum": 1, "default": 30, "description": "seconds"},
+                        "volume": {"type": "string"},
+                        "limit": {"type": "integer", "minimum": 1, "default": 10}
+                    }
                 }
             },
             {
@@ -207,171 +478,123 @@ fn call_tool(id: &Value, params: &Value) -> String {
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
-    let volume = match args.get("volume") {
-        None => "C",
-        Some(v) => match v.as_str() {
-            Some(s) => s,
-            None => return tool_result_error(
-                id,
-                &json!({"error": "bad_args", "tool": name, "arg": "volume", "expected": "string"})
-                    .to_string(),
-            ),
-        },
-    };
-    let request = match name {
+    match name {
         "find" => {
-            fn opt_globs(args: &Value, key: &str) -> Result<Option<Vec<String>>, ()> {
-                match args.get(key) {
-                    None | Some(Value::Null) => Ok(None),
-                    Some(Value::String(s)) => Ok(Some(vec![s.clone()])),
-                    Some(Value::Array(items))
-                        if !items.is_empty() && items.iter().all(|item| item.is_string()) =>
-                    {
-                        Ok(Some(
-                            items
-                                .iter()
-                                .map(|i| i.as_str().unwrap().to_string())
-                                .collect(),
-                        ))
+            let prepared = match prepare_roots(&args, "find") {
+                Ok(prepared) => prepared,
+                Err(error) => return tool_result_error(id, &error.to_string()),
+            };
+            let limit = match opt_u64(&args, "limit", 100, 1) {
+                Ok(limit) => limit,
+                Err(()) => {
+                    return tool_result_error(
+                        id,
+                        &bad_args("find", "limit", "integer>=1").to_string(),
+                    )
+                }
+            };
+            let mut req =
+                json!({"op": "find", "limit": limit, "roots": roots_json(&prepared.roots)});
+            if let Err((arg, expected)) = put_find_predicates(&args, &mut req) {
+                return tool_result_error(id, &bad_args("find", arg, expected).to_string());
+            }
+            match call_daemon(&prepared.volume, req) {
+                Ok(response) => emit_response(id, response, Some(&prepared.volume)),
+                Err(message) => tool_result_error(id, &message),
+            }
+        }
+        "rg" => {
+            let (prepared, mut req) = match rg_request(&args, "rg", false) {
+                Ok(value) => value,
+                Err(error) => return tool_result_error(id, &error.to_string()),
+            };
+            let limit = match opt_u64(&args, "limit", 100, 1) {
+                Ok(limit) => limit,
+                Err(()) => {
+                    return tool_result_error(
+                        id,
+                        &bad_args("rg", "limit", "integer>=1").to_string(),
+                    )
+                }
+            };
+            req["limit"] = json!(limit);
+            match call_daemon(&prepared.volume, req) {
+                Ok(response) => emit_response(id, response, Some(&prepared.volume)),
+                Err(message) => tool_result_error(id, &message),
+            }
+        }
+        "await" => {
+            let (prepared, mut req) = match rg_request(&args, "await", true) {
+                Ok(value) => value,
+                Err(error) => return tool_result_error(id, &error.to_string()),
+            };
+            let limit = match opt_u64(&args, "limit", 10, 1) {
+                Ok(limit) => limit,
+                Err(()) => {
+                    return tool_result_error(
+                        id,
+                        &bad_args("await", "limit", "integer>=1").to_string(),
+                    )
+                }
+            };
+            let timeout = match opt_u64(&args, "timeout", 30, 1) {
+                Ok(timeout) => timeout,
+                Err(()) => {
+                    return tool_result_error(
+                        id,
+                        &bad_args("await", "timeout", "integer>=1 seconds").to_string(),
+                    )
+                }
+            };
+            req["limit"] = json!(limit);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
+            loop {
+                match call_daemon(&prepared.volume, req.clone()) {
+                    Ok(response) => {
+                        let total = response
+                            .get("total_matches")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        if total > 0 {
+                            return emit_response(id, response, Some(&prepared.volume));
+                        }
                     }
-                    _ => Err(()),
+                    Err(message) => return tool_result_error(id, &message),
                 }
-            }
-            fn opt_scalar(args: &Value, key: &str) -> Result<Option<String>, ()> {
-                match args.get(key) {
-                    None | Some(Value::Null) => Ok(None),
-                    Some(Value::String(s)) => Ok(Some(s.clone())),
-                    Some(Value::Number(n)) if n.is_u64() || n.is_i64() => Ok(Some(n.to_string())),
-                    _ => Err(()),
+                if std::time::Instant::now() >= deadline {
+                    return tool_result_error(
+                        id,
+                        &json!({"error": "timeout", "tool": "await", "timeout_seconds": timeout})
+                            .to_string(),
+                    );
                 }
+                std::thread::sleep(std::time::Duration::from_millis(250));
             }
-            let bad = |arg: &str, expected: &str| {
-                tool_result_error(
-                    id,
-                    &json!({"error": "bad_args", "tool": "find", "arg": arg, "expected": expected})
-                        .to_string(),
-                )
-            };
-            let pattern = match opt_globs(&args, "pattern") {
-                Ok(v) => v,
-                Err(()) => return bad("pattern", "string or array of strings"),
-            };
-            let group_g = match opt_globs(&args, "glob") {
-                Ok(v) => v,
-                Err(()) => return bad("glob", "string or array of strings"),
-            };
-            let group_i = match opt_globs(&args, "iglob") {
-                Ok(v) => v,
-                Err(()) => return bad("iglob", "string or array of strings"),
-            };
-            let mut find_lists: Vec<(&str, Option<Vec<String>>)> = Vec::new();
-            for key in ["name", "iname", "path", "ipath"] {
-                let value = match opt_globs(&args, key) {
-                    Ok(value) => value,
-                    Err(()) => return bad(key, "string or array of strings"),
-                };
-                find_lists.push((key, value));
-            }
-            let mut find_scalars: Vec<(&str, Option<String>)> = Vec::new();
-            for key in ["type", "size", "mtime"] {
-                let value = match opt_scalar(&args, key) {
-                    Ok(value) => value,
-                    Err(()) => return bad(key, "string"),
-                };
-                find_scalars.push((key, value));
-            }
-            let maxdepth = match args.get("maxdepth") {
-                None | Some(Value::Null) => None,
-                Some(value) => match value.as_u64() {
-                    Some(depth) => Some(depth),
-                    None => return bad("maxdepth", "integer>=0"),
-                },
-            };
-            let has_find_predicates = find_lists.iter().any(|(_, value)| value.is_some())
-                || find_scalars.iter().any(|(_, value)| value.is_some())
-                || maxdepth.is_some();
-            let grouped = group_g.is_some() || group_i.is_some();
-            if grouped && pattern.is_some() {
-                return bad("pattern", "cannot be combined with glob/iglob");
-            }
-            if !grouped && pattern.is_none() && !has_find_predicates {
-                return bad(
-                    "pattern",
-                    "string or array of strings; glob/iglob groups; or GNU find predicates",
-                );
-            }
-            let case_sensitive = match args.get("case_sensitive") {
-                None => false,
-                Some(value) => match value.as_bool() {
-                    Some(value) => value,
-                    None => {
-                        return tool_result_error(
-                            id,
-                            &json!({"error": "bad_args", "tool": "find", "arg": "case_sensitive", "expected": "boolean"}).to_string(),
-                        );
-                    }
-                },
-            };
-            let limit = match args.get("limit") {
-                None => 100,
-                Some(l) => match l.as_u64().filter(|n| *n >= 1) {
-                    Some(n) => n,
-                    None => return tool_result_error(id, &json!({"error": "bad_args", "tool": "find", "arg": "limit", "expected": "integer>=1"}).to_string()),
-                },
-            };
-            let mut req = if grouped {
-                let mut req = json!({"op": "find", "limit": limit});
-                if let Some(g) = group_g {
-                    req["glob"] = json!(g);
+        }
+        "checkpoint" | "since" => {
+            let volume = match opt_scalar(&args, "volume") {
+                Ok(value) => normalize_volume(&value.unwrap_or_else(|| "C".to_string())),
+                Err(()) => {
+                    return tool_result_error(id, &bad_args(name, "volume", "string").to_string())
                 }
-                if let Some(i) = group_i {
-                    req["iglob"] = json!(i);
-                }
-                req
-            } else if let Some(pattern) = pattern {
-                json!({"op": "find", "pattern": pattern, "case_sensitive": case_sensitive, "limit": limit})
+            };
+            let req = if name == "checkpoint" {
+                json!({"op": "checkpoint"})
             } else {
-                json!({"op": "find", "limit": limit})
+                let Some(usn) = args.get("usn").and_then(|u| u.as_i64()) else {
+                    return tool_result_error(id, &bad_args("since", "usn", "integer").to_string());
+                };
+                json!({"op": "since", "usn": usn, "vol": volume})
             };
-            for (key, value) in find_lists {
-                if let Some(value) = value {
-                    req[key] = json!(value);
-                }
-            }
-            for (key, value) in find_scalars {
-                if let Some(value) = value {
-                    req[key] = json!(value);
-                }
-            }
-            if let Some(depth) = maxdepth {
-                req["maxdepth"] = json!(depth);
-            }
-            req
-        }
-        "checkpoint" => json!({"op": "checkpoint"}),
-        "since" => {
-            let Some(usn) = args.get("usn").and_then(|u| u.as_i64()) else {
-                return tool_result_error(id, &json!({"error": "bad_args", "tool": "since", "arg": "usn", "expected": "integer"}).to_string());
-            };
-            json!({"op": "since", "usn": usn, "vol": volume})
-        }
-        _ => {
-            return tool_result_error(
-                id,
-                &json!({"error": "unknown_tool", "tool": name}).to_string(),
-            )
-        }
-    };
-    match call_daemon(volume, request) {
-        Ok(response) => {
-            let text = serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_string());
-            if response.get("ok") == Some(&json!(false)) {
-                tool_result_error(id, &text)
-            } else {
-                tool_result_text(id, &text, response)
+            match call_daemon(&volume, req) {
+                Ok(response) => emit_response(id, response, None),
+                Err(message) => tool_result_error(id, &message),
             }
         }
-        Err(message) => tool_result_error(id, &message),
+        _ => tool_result_error(
+            id,
+            &json!({"error": "unknown_tool", "tool": name}).to_string(),
+        ),
     }
 }
 

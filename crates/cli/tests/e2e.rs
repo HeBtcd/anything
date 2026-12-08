@@ -65,6 +65,7 @@ fn help_exposes_agent_commands() {
     let text = String::from_utf8_lossy(&output.stdout);
     for needle in [
         "find",
+        "rg",
         "scan",
         "daemon",
         "checkpoint",
@@ -74,4 +75,16 @@ fn help_exposes_agent_commands() {
     ] {
         assert!(text.contains(needle), "missing {needle}");
     }
+}
+
+#[test]
+fn rg_without_files_is_a_structured_error_before_touching_the_daemon() {
+    let output = Command::new(env!("CARGO_BIN_EXE_anything"))
+        .args(["rg", "-g", "*.rs"])
+        .output()
+        .expect("run anything rg");
+    assert_eq!(output.status.code(), Some(2));
+    let payload: Value = serde_json::from_slice(&output.stderr).expect("structured error JSON");
+    assert_eq!(payload["error"], "bad_args");
+    assert_eq!(payload["arg"], "--files");
 }

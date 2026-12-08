@@ -1023,7 +1023,7 @@ fn spawn_detached_hold_open(
     }
     Ok(DetachedChild {
         process: OwnedHandle(process_info.hProcess),
-        pid: process_info.dwProcessId
+        pid: process_info.dwProcessId,
     })
 }
 
@@ -1108,7 +1108,7 @@ fn mark_pending_delete(path: &Path) -> Result<PendingDeleteProof> {
     };
     Ok(PendingDeleteProof {
         handle: owned,
-        probe_reopen_os_error: probe_error
+        probe_reopen_os_error: probe_error,
     })
 }
 

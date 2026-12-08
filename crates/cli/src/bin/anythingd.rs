@@ -21,7 +21,10 @@ fn main() {
                 "pid": std::process::id(),
                 "died": format!("{}", e),
             });
-            let _ = std::fs::write(&sf, serde_json::to_string_pretty(&state).unwrap_or_default());
+            let _ = std::fs::write(
+                &sf,
+                serde_json::to_string_pretty(&state).unwrap_or_default(),
+            );
         }
         std::process::exit(1);
     }

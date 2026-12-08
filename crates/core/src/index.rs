@@ -378,6 +378,98 @@ impl Index {
         out
     }
 
+    pub fn link_count(&self, slot: usize) -> usize {
+        let Some(node) = self.nodes.get(slot) else {
+            return 0;
+        };
+        if node.parent == NO_LINK {
+            0
+        } else {
+            1 + self
+                .extra_links
+                .get(&(slot as u32))
+                .map(|links| links.len())
+                .unwrap_or(0)
+        }
+    }
+
+    pub fn link_of(&self, slot: usize, link_idx: usize) -> Option<Link> {
+        let node = self.nodes.get(slot)?;
+        if node.parent == NO_LINK {
+            return None;
+        }
+        if link_idx == 0 {
+            return Some(Link {
+                parent: node.parent,
+                name: node.name,
+            });
+        }
+        self.extra_links
+            .get(&(slot as u32))
+            .and_then(|links| links.get(link_idx - 1))
+            .copied()
+    }
+
+    pub fn root_slot(&self) -> Option<usize> {
+        self.nodes.iter().enumerate().find_map(|(slot, node)| {
+            if node.flags.contains(NodeFlags::IN_USE)
+                && node.flags.contains(NodeFlags::IS_DIR)
+                && node.parent as usize == slot
+            {
+                Some(slot)
+            } else {
+                None
+            }
+        })
+    }
+
+    pub fn slot_for_path(&self, path: &str) -> Option<usize> {
+        let mut current = self.root_slot()?;
+        let path = path.trim_start_matches('\\');
+        if path.is_empty() {
+            return Some(current);
+        }
+        for component in path.split('\\').filter(|part| !part.is_empty()) {
+            let units: Vec<u16> = component.encode_utf16().collect();
+            let name = self.names.lookup(&units)?;
+            let mut candidates = Vec::new();
+            self.slots_for_name(name, &mut candidates);
+            current = candidates.into_iter().find(|slot| {
+                self.links_of(*slot)
+                    .iter()
+                    .any(|link| link.parent as usize == current && link.name == name)
+            })?;
+        }
+        Some(current)
+    }
+
+    pub fn link_could_be_under_root(&self, slot: usize, link_idx: usize, root_slot: usize) -> bool {
+        if slot == root_slot {
+            return true;
+        }
+        let Some(link) = self.link_of(slot, link_idx) else {
+            return false;
+        };
+        let mut current = link.parent as usize;
+        for _ in 0..1024 {
+            if current == root_slot {
+                return true;
+            }
+            let Some(node) = self.nodes.get(current) else {
+                return false;
+            };
+            if !node.flags.contains(NodeFlags::IN_USE) || node.parent == NO_LINK {
+                return false;
+            }
+            let parent = node.parent as usize;
+            if parent == current {
+                return false;
+            }
+            current = parent;
+        }
+        false
+    }
+
     fn clear_slot(&mut self, slot: usize) {
         let old_links = self.links_of(slot);
         for link in old_links {

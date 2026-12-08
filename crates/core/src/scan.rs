@@ -2,7 +2,9 @@ use crate::extract::extract;
 use crate::index::{Index, RecordData};
 use crate::watermark::Watermark;
 use anything_ntfs_io::{UsnJournal, Volume};
-use anything_ntfs_parse::{data_runs::decode, AttributeType, BootSector, FileRecord, ParseError, UpCaseTable};
+use anything_ntfs_parse::{
+    data_runs::decode, AttributeType, BootSector, FileRecord, ParseError, UpCaseTable,
+};
 
 #[derive(Debug)]
 pub enum ScanError {
@@ -103,13 +105,11 @@ pub fn scan_volume(vol: &Volume, volume_guid: [u8; 16]) -> ScanResult<ColdScan> 
 
     let mut recbuf = vec![0u8; recsize as usize];
     vol.read_exact_at(boot.mft_lcn * cluster, &mut recbuf)?;
-    let rec0 =
-        FileRecord::parse(&recbuf, true)?;
+    let rec0 = FileRecord::parse(&recbuf, true)?;
     let extents = extents_of(&rec0)?;
 
     let mft_bytes = {
-        let attrs = anything_ntfs_parse::attributes(&rec0)
-            ?;
+        let attrs = anything_ntfs_parse::attributes(&rec0)?;
         let mut size = 0u64;
         for attr in &attrs {
             if attr.attribute_type == AttributeType::Data && attr.name.is_none() {

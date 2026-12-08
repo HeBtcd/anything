@@ -1,7 +1,11 @@
 use crate::find::{fnmatch_path, FindPredicates, MtimeSpec, SizeSpec};
 use crate::index::{Index, Node, NodeFlags};
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::overrides::{Override, OverrideBuilder};
-use std::path::Path;
+use ignore::Match;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 enum NamePrefilter {
     None,
@@ -163,11 +167,149 @@ fn has_ignored_parent(matcher: &Override, path: &str) -> bool {
         .any(|parent| !parent.as_os_str().is_empty() && matcher.matched(parent, true).is_ignore())
 }
 
+#[derive(Clone)]
+struct DirIgnores {
+    ignore: Gitignore,
+    gitignore: Gitignore,
+}
+
+struct RgIgnoreFiles {
+    volume: String,
+    cache: Mutex<HashMap<PathBuf, DirIgnores>>,
+}
+
+impl RgIgnoreFiles {
+    fn new(volume: &str) -> Self {
+        Self {
+            volume: volume.to_string(),
+            cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn host_path(&self, path: &str) -> PathBuf {
+        if path == "\\" || path == "\\." {
+            PathBuf::from(format!(r"{}:\", self.volume))
+        } else {
+            PathBuf::from(format!("{}:{}", self.volume, path))
+        }
+    }
+
+    fn load_dir(dir: &Path) -> DirIgnores {
+        let mut ignore_builder = GitignoreBuilder::new(dir);
+        let ignore_path = dir.join(".ignore");
+        if ignore_path.is_file() {
+            let _ = ignore_builder.add(&ignore_path);
+        }
+        let ignore = ignore_builder.build().unwrap_or_else(|_| Gitignore::empty());
+
+        let mut gitignore_builder = GitignoreBuilder::new(dir);
+        let gitignore_path = dir.join(".gitignore");
+        if gitignore_path.is_file()
+            && dir.ancestors().any(|ancestor| ancestor.join(".git").exists())
+        {
+            let _ = gitignore_builder.add(&gitignore_path);
+        }
+        let gitignore = gitignore_builder
+            .build()
+            .unwrap_or_else(|_| Gitignore::empty());
+        DirIgnores { ignore, gitignore }
+    }
+
+    fn dir_ignores(&self, dir: &Path) -> DirIgnores {
+        let key = dir.to_path_buf();
+        if let Some(found) = self.cache.lock().unwrap().get(&key) {
+            return found.clone();
+        }
+        let loaded = Self::load_dir(dir);
+        self.cache.lock().unwrap().insert(key, loaded.clone());
+        loaded
+    }
+
+    fn ignored(&self, path: &str, is_dir: bool) -> bool {
+        let host = self.host_path(path);
+        let Some(mut dir) = host.parent().map(|parent| parent.to_path_buf()) else {
+            return false;
+        };
+        loop {
+            let rules = self.dir_ignores(&dir);
+            for matcher in [&rules.ignore, &rules.gitignore] {
+                match matcher.matched_path_or_any_parents(&host, is_dir) {
+                    Match::Ignore(_) => return true,
+                    Match::Whitelist(_) => return false,
+                    Match::None => {}
+                }
+            }
+            if !dir.pop() {
+                return false;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SearchRoot {
+    pub canonical: String,
+    pub display: String,
+    pub is_dir: bool,
+}
+
+pub struct RootMatch {
+    pub depth: usize,
+    pub presented: String,
+    pub relative: String,
+}
+
+fn join_display_path(display: &str, relative: &str) -> String {
+    if relative.is_empty() {
+        display.to_string()
+    } else if display.is_empty() {
+        relative.to_string()
+    } else if display.ends_with('/') {
+        format!("{}{}", display, relative)
+    } else {
+        format!("{}/{}", display, relative)
+    }
+}
+
+pub fn match_search_root(path: &str, root: &SearchRoot) -> Option<RootMatch> {
+    let canonical = if root.canonical.len() > 1 {
+        root.canonical.trim_end_matches('\\')
+    } else {
+        root.canonical.as_str()
+    };
+    let relative = if canonical == "\\" {
+        if path == "\\" || path == "\\." {
+            ""
+        } else {
+            path.trim_start_matches('\\')
+        }
+    } else if path == canonical {
+        ""
+    } else if root.is_dir {
+        let prefix = format!("{}\\", canonical);
+        path.strip_prefix(&prefix)?
+    } else {
+        return None;
+    };
+    let depth = if relative.is_empty() {
+        0
+    } else {
+        relative.split('\\').filter(|part| !part.is_empty()).count()
+    };
+    let relative = relative.replace('\\', "/");
+    Some(RootMatch {
+        depth,
+        presented: join_display_path(&root.display, &relative),
+        relative,
+    })
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Query {
     pub name_substring: Option<Vec<u16>>,
     pub exts: Option<Vec<Vec<u16>>>,
     pub path_prefix: Option<Vec<u16>>,
+    pub roots: Vec<SearchRoot>,
     pub size_min: Option<u64>,
     pub size_max: Option<u64>,
     pub size_match: Option<SizeSpec>,
@@ -175,6 +317,8 @@ pub struct Query {
     pub mtime_match: Option<MtimeSpec>,
     pub files: bool,
     pub dirs: bool,
+    pub rg_filters: bool,
+    pub volume: Option<String>,
 }
 
 pub struct Hit {
@@ -324,7 +468,7 @@ impl Index {
         ascii_fastpath: bool,
         limit: usize,
     ) -> (Vec<Hit>, usize) {
-        self.find_fast_with_path_filter(q, upcase, ascii_fastpath, limit, None)
+        self.find_fast_with_path_filter(q, upcase, ascii_fastpath, limit, None, None)
     }
 
     fn find_fast_with_path_filter(
@@ -334,6 +478,7 @@ impl Index {
         ascii_fastpath: bool,
         limit: usize,
         path_filter: Option<&(dyn Fn(&str, bool) -> bool + Sync)>,
+        root_slots: Option<&[usize]>,
     ) -> (Vec<Hit>, usize) {
         let need_names = q.name_substring.is_some() || q.exts.is_some();
         let ascii_needle_bits = if ascii_fastpath && q.exts.is_none() {
@@ -421,9 +566,20 @@ impl Index {
                 if node.parent == crate::index::NO_LINK {
                     continue;
                 }
-                for (link_idx, link) in self.links_of(slot).iter().enumerate() {
+                for link_idx in 0..self.link_count(slot) {
+                    let Some(link) = self.link_of(slot, link_idx) else {
+                        continue;
+                    };
                     if !name_matches(link.name) {
                         continue;
+                    }
+                    if let Some(slots) = root_slots {
+                        if !slots
+                            .iter()
+                            .any(|root| self.link_could_be_under_root(slot, link_idx, *root))
+                        {
+                            continue;
+                        }
                     }
                     if let Some(filter) = path_filter {
                         let Some(path) = self.path_of(slot, link_idx) else {
@@ -569,14 +725,21 @@ impl Index {
         ascii_fastpath: bool,
         limit: usize,
     ) -> Result<(Vec<Hit>, usize), String> {
-        if globs.is_empty() && iglobs.is_empty() && predicates.is_empty() {
-            return Err("at least one glob pattern or find predicate is required".to_string());
+        if globs.is_empty() && iglobs.is_empty() && predicates.is_empty() && q.roots.is_empty() {
+            return Err(
+                "at least one glob pattern, find predicate, or search root is required".to_string(),
+            );
         }
         let compiled = if globs.is_empty() && iglobs.is_empty() {
             None
         } else {
             Some(compile_override(globs, iglobs)?)
         };
+        let rg_ignore_files = q
+            .volume
+            .as_deref()
+            .filter(|_| q.rg_filters)
+            .map(RgIgnoreFiles::new);
         let mut effective_q = q.clone();
         effective_q.path_prefix = None;
         match predicates.file_type {
@@ -629,8 +792,36 @@ impl Index {
             .map(|compiled| !compiled.matcher.is_empty())
             .unwrap_or(false);
         let needs_find_filter = predicates.needs_path_filter();
-        let needs_path_filter = needs_glob_filter || needs_find_filter || q.path_prefix.is_some();
+        let has_roots = !q.roots.is_empty();
+        let needs_path_filter =
+            needs_glob_filter || needs_find_filter || q.path_prefix.is_some() || has_roots;
         let path_filter = |path: &str, is_dir: bool| {
+            let mut root_relative = String::new();
+            if has_roots {
+                let mut matched_root = false;
+                for root in &q.roots {
+                    let Some(root_match) = match_search_root(path, root) else {
+                        continue;
+                    };
+                    if needs_find_filter
+                        && !predicates.matches_presented(&root_match.presented, root_match.depth)
+                    {
+                        continue;
+                    }
+                    root_relative = root_match.relative;
+                    matched_root = true;
+                    break;
+                }
+                if !matched_root {
+                    return false;
+                }
+            } else if needs_find_filter {
+                let candidate = fnmatch_path(path);
+                if !predicates.matches_path(&candidate) {
+                    return false;
+                }
+            }
+            let mut override_whitelisted = false;
             if needs_glob_filter {
                 let compiled = compiled.as_ref().expect("glob filter without matcher");
                 let candidate = volume_relative_path(path);
@@ -639,6 +830,7 @@ impl Index {
                 }
                 let matched = compiled.matcher.matched(Path::new(candidate), is_dir);
                 let included = if matched.is_whitelist() {
+                    override_whitelisted = true;
                     true
                 } else if matched.is_ignore() {
                     false
@@ -649,10 +841,31 @@ impl Index {
                     return false;
                 }
             }
-            if needs_find_filter {
-                let candidate = fnmatch_path(path);
-                if !predicates.matches_path(&candidate) {
+            if q.rg_filters {
+                let relative = if has_roots {
+                    root_relative.as_str()
+                } else {
+                    volume_relative_path(path)
+                };
+                let parts = relative.split('/').filter(|part| !part.is_empty()).collect::<Vec<_>>();
+                let mut hidden_leaf = false;
+                for (index, part) in parts.iter().enumerate() {
+                    if part.len() > 1 && part.starts_with('.') {
+                        if index + 1 < parts.len() {
+                            return false;
+                        }
+                        hidden_leaf = true;
+                    }
+                }
+                if hidden_leaf && !override_whitelisted {
                     return false;
+                }
+            }
+            if !override_whitelisted {
+                if let Some(ignore_files) = &rg_ignore_files {
+                    if ignore_files.ignored(path, is_dir) {
+                        return false;
+                    }
                 }
             }
             if let Some(prefix) = &q.path_prefix {
@@ -666,12 +879,23 @@ impl Index {
         } else {
             None
         };
+        let root_slots = if !has_roots || q.roots.iter().any(|root| root.canonical == "\\") {
+            None
+        } else {
+            Some(
+                q.roots
+                    .iter()
+                    .filter_map(|root| self.slot_for_path(&root.canonical))
+                    .collect::<Vec<_>>(),
+            )
+        };
         Ok(self.find_fast_with_path_filter(
             &effective_q,
             upcase,
             ascii_fastpath,
             limit,
             path_filter,
+            root_slots.as_deref(),
         ))
     }
 }

@@ -126,13 +126,19 @@ pub fn self_elevate_and_relay() -> Result<Value> {
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, WaitForSingleObject, INFINITE,
     };
-    use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW, SEE_MASK_NOCLOSEPROCESS};
+    use windows_sys::Win32::UI::Shell::{
+        ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
     let exe = std::env::current_exe().context("current_exe")?;
-    let result_path = std::env::temp_dir().join(format!("anything-install-{}.json", std::process::id()));
+    let result_path =
+        std::env::temp_dir().join(format!("anything-install-{}.json", std::process::id()));
     let _ = std::fs::remove_file(&result_path);
-    let params = format!("install --elevated-child --result \"{}\"", result_path.display());
+    let params = format!(
+        "install --elevated-child --result \"{}\"",
+        result_path.display()
+    );
 
     let verb = utf16("runas");
     let file = utf16(&exe.to_string_lossy());
@@ -147,7 +153,11 @@ pub fn self_elevate_and_relay() -> Result<Value> {
     let ok = unsafe { ShellExecuteExW(&mut info) };
     if ok == 0 {
         let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
-        let status = if err == 1223 { "elevation_declined" } else { "elevation_failed" };
+        let status = if err == 1223 {
+            "elevation_declined"
+        } else {
+            "elevation_failed"
+        };
         return Ok(json!({"status": status, "os_error": err}));
     }
     let handle = info.hProcess;

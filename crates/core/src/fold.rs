@@ -132,4 +132,3 @@ pub fn fold(paths: &[String], budget: usize) -> FoldedOutput {
         header_only: false,
     }
 }
-

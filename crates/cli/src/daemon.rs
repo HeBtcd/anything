@@ -3,7 +3,7 @@ use anything_core::find::{
     parse_find_type, parse_mtime_spec, parse_size_spec, FindPredicates, Fnmatch,
 };
 use anything_core::index::Index;
-use anything_core::query::Query;
+use anything_core::query::{Query, SearchRoot};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, RwLock};
@@ -17,6 +17,7 @@ pub struct Shared {
     pub skipped: RwLock<u64>,
     pub token: String,
     pub ascii_fastpath: bool,
+    pub volume: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -205,6 +206,7 @@ pub fn run(volspec: &str) -> Result<()> {
         skipped: RwLock::new(0),
         token: token.clone(),
         ascii_fastpath,
+        volume: volspec.trim_end_matches(':').to_uppercase(),
     });
 
     drain_journal(&vol, &shared, scan_usn)?;
@@ -284,7 +286,10 @@ fn handle_request(line: &str, shared: &Arc<Shared>) -> String {
     }
     match req.get("op").and_then(|o| o.as_str()) {
         Some("find") => {
-            fn parse_strings(req: &serde_json::Value, key: &str) -> Result<Option<Vec<String>>, ()> {
+            fn parse_strings(
+                req: &serde_json::Value,
+                key: &str,
+            ) -> Result<Option<Vec<String>>, ()> {
                 match req.get(key) {
                     None | Some(serde_json::Value::Null) => Ok(None),
                     Some(serde_json::Value::String(s)) => Ok(Some(vec![s.clone()])),
@@ -307,6 +312,36 @@ fn handle_request(line: &str, shared: &Arc<Shared>) -> String {
                     Some(serde_json::Value::String(s)) => Ok(Some(s.clone())),
                     Some(serde_json::Value::Number(n)) if n.is_u64() || n.is_i64() => {
                         Ok(Some(n.to_string()))
+                    }
+                    _ => Err(()),
+                }
+            }
+            fn parse_roots(req: &serde_json::Value) -> Result<Vec<SearchRoot>, ()> {
+                match req.get("roots") {
+                    None | Some(serde_json::Value::Null) => Ok(Vec::new()),
+                    Some(serde_json::Value::Array(items)) if !items.is_empty() => {
+                        let mut roots = Vec::with_capacity(items.len());
+                        for item in items {
+                            let Some(obj) = item.as_object() else {
+                                return Err(());
+                            };
+                            let Some(canonical) = obj.get("canonical").and_then(|v| v.as_str())
+                            else {
+                                return Err(());
+                            };
+                            let display = obj
+                                .get("display")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(canonical);
+                            let is_dir =
+                                obj.get("is_dir").and_then(|v| v.as_bool()).unwrap_or(true);
+                            roots.push(SearchRoot {
+                                canonical: canonical.to_string(),
+                                display: display.to_string(),
+                                is_dir,
+                            });
+                        }
+                        Ok(roots)
                     }
                     _ => Err(()),
                 }
@@ -338,6 +373,15 @@ fn handle_request(line: &str, shared: &Arc<Shared>) -> String {
             let group_i = match parse_strings(&req, "iglob") {
                 Ok(v) => v,
                 Err(()) => return bad_patterns(),
+            };
+            let roots = match parse_roots(&req) {
+                Ok(roots) => roots,
+                Err(()) => {
+                    return bad_arg(
+                        "roots",
+                        "non-empty array of {canonical, display, is_dir} objects",
+                    )
+                }
             };
             let mut find_args = FindArgs::default();
             for (key, target) in [
@@ -406,7 +450,7 @@ fn handle_request(line: &str, shared: &Arc<Shared>) -> String {
                 } else {
                     (patterns, Vec::new())
                 }
-            } else if find_args.is_empty() {
+            } else if find_args.is_empty() && roots.is_empty() {
                 return bad_patterns();
             } else {
                 (Vec::new(), Vec::new())
@@ -414,9 +458,16 @@ fn handle_request(line: &str, shared: &Arc<Shared>) -> String {
             let limit = req.get("limit").and_then(|l| l.as_u64()).unwrap_or(100) as usize;
             let ix = shared.index.read().unwrap();
             let upcase = |u: &[u16]| shared.upcase.upcase_units(u);
+            let rg_filters = req
+                .get("rg_filters")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let q = Query {
+                roots,
                 files: true,
                 dirs: true,
+                rg_filters,
+                volume: Some(shared.volume.clone()),
                 ..Default::default()
             };
             let t0 = std::time::Instant::now();
@@ -695,15 +746,37 @@ fn find_request(
     find_args: &FindArgs,
     limit: usize,
 ) -> serde_json::Value {
+    find_request_with_roots(globs, iglobs, find_args, &[], limit, false)
+}
+
+fn find_request_with_roots(
+    globs: &[String],
+    iglobs: &[String],
+    find_args: &FindArgs,
+    roots: &[SearchRoot],
+    limit: usize,
+    rg_filters: bool,
+) -> serde_json::Value {
     let mut req = serde_json::json!({
         "op": "find",
         "limit": limit,
+        "rg_filters": rg_filters,
     });
     if !globs.is_empty() {
         req["glob"] = serde_json::json!(globs);
     }
     if !iglobs.is_empty() {
         req["iglob"] = serde_json::json!(iglobs);
+    }
+    if !roots.is_empty() {
+        req["roots"] = serde_json::json!(roots
+            .iter()
+            .map(|root| serde_json::json!({
+                "canonical": root.canonical,
+                "display": root.display,
+                "is_dir": root.is_dir,
+            }))
+            .collect::<Vec<_>>());
     }
     find_args.put_json(&mut req);
     req
@@ -717,6 +790,21 @@ pub fn query_daemon_with_find(
     limit: usize,
 ) -> std::result::Result<serde_json::Value, &'static str> {
     call_daemon(volspec, find_request(globs, iglobs, find_args, limit))
+}
+
+pub fn query_daemon_scoped(
+    volspec: &str,
+    globs: &[String],
+    iglobs: &[String],
+    find_args: &FindArgs,
+    roots: &[SearchRoot],
+    limit: usize,
+    rg_filters: bool,
+) -> std::result::Result<serde_json::Value, &'static str> {
+    call_daemon(
+        volspec,
+        find_request_with_roots(globs, iglobs, find_args, roots, limit, rg_filters),
+    )
 }
 
 #[cfg(test)]
@@ -771,6 +859,7 @@ mod tests {
             skipped: RwLock::new(0),
             token: "t".to_string(),
             ascii_fastpath: true,
+            volume: "C".to_string(),
         })
     }
 
@@ -807,13 +896,36 @@ mod tests {
     #[test]
     fn invalid_find_predicate_is_structured_bad_args() {
         let shared = test_shared();
-        let resp = request(
-            &shared,
-            serde_json::json!({"op": "find", "size": "12x"}),
-        );
+        let resp = request(&shared, serde_json::json!({"op": "find", "size": "12x"}));
         assert_eq!(resp["ok"], false, "{resp}");
         assert_eq!(resp["error"]["code"], "bad_args", "{resp}");
         assert_eq!(resp["error"]["arg"], "size", "{resp}");
+    }
+
+    #[test]
+    fn roots_scope_find_and_make_predicateless_queries_valid() {
+        let shared = test_shared();
+        let roots = serde_json::json!([{"canonical": r"\Dev", "display": ".", "is_dir": true}]);
+        let resp = request(&shared, serde_json::json!({"op": "find", "roots": roots}));
+        assert_eq!(resp["ok"], true, "{resp}");
+        assert_eq!(resp["total_matches"], 4, "{resp}");
+
+        let roots = serde_json::json!([{"canonical": r"\Dev", "display": ".", "is_dir": true}]);
+        let resp = request(
+            &shared,
+            serde_json::json!({"op": "find", "roots": roots, "maxdepth": 1}),
+        );
+        assert_eq!(resp["ok"], true, "{resp}");
+        assert_eq!(resp["total_matches"], 2, "{resp}");
+
+        let roots = serde_json::json!([{"canonical": r"\Dev", "display": ".", "is_dir": true}]);
+        let resp = request(
+            &shared,
+            serde_json::json!({"op": "find", "roots": roots, "path": "./src/main.rs"}),
+        );
+        assert_eq!(resp["ok"], true, "{resp}");
+        assert_eq!(resp["total_matches"], 1, "{resp}");
+        assert_eq!(resp["hits"][0], r"\Dev\src\main.rs", "{resp}");
     }
 
     #[test]

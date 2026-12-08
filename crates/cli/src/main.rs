@@ -1,7 +1,8 @@
 use anyhow::Result;
 use anything_core::fold::fold;
 use anything_core::index::{Index, RecordData};
-use anything_core::query::Query;
+use anything_core::query::{match_search_root, Query, SearchRoot};
+use anything_core::roots::{resolve_search_root, rewrite_rg_glob, windows_absolute_path};
 use clap::{Parser, Subcommand};
 
 mod daemon;
@@ -17,18 +18,8 @@ struct Args {
 #[derive(Subcommand)]
 enum Cmd {
     Find {
-        #[arg(num_args = 0.., help = "convenience patterns, like rg --iglob (or -g with --case-sensitive)")]
-        pattern: Vec<String>,
-        #[arg(short = 'g', long, help = "case-sensitive glob, repeatable, like rg -g")]
-        glob: Vec<String>,
-        #[arg(long, help = "case-insensitive glob, repeatable, like rg --iglob; wins over -g")]
-        iglob: Vec<String>,
-        #[arg(long, default_value = "C")]
-        vol: String,
-        #[arg(long)]
-        ext: Vec<String>,
-        #[arg(long, help = "path prefix constraint; use --path for GNU find -path")]
-        prefix: Option<String>,
+        #[arg(num_args = 0.., help = "GNU find starting paths; defaults to .")]
+        roots: Vec<String>,
         #[arg(long, help = "GNU find -name fnmatch pattern, repeatable")]
         name: Vec<String>,
         #[arg(long, help = "GNU find -iname fnmatch pattern, repeatable")]
@@ -39,20 +30,56 @@ enum Cmd {
         ipath: Vec<String>,
         #[arg(long = "type", help = "GNU find -type: f or d")]
         type_: Option<String>,
-        #[arg(long, allow_negative_numbers = true, help = "GNU find -size predicate, such as 1M, +512c, or -2")]
+        #[arg(
+            long,
+            allow_negative_numbers = true,
+            help = "GNU find -size predicate, such as 1M, +512c, or -2"
+        )]
         size: Option<String>,
-        #[arg(long, allow_negative_numbers = true, help = "GNU find -mtime predicate, such as 0, +7, or -1")]
+        #[arg(
+            long,
+            allow_negative_numbers = true,
+            help = "GNU find -mtime predicate, such as 0, +7, or -1"
+        )]
         mtime: Option<String>,
-        #[arg(long, help = "GNU find -maxdepth, with the volume root as depth 0")]
+        #[arg(long, help = "GNU find -maxdepth, relative to each starting path")]
         maxdepth: Option<usize>,
+        #[arg(long)]
+        vol: Option<String>,
         #[arg(long, default_value_t = 500)]
         max_results: usize,
         #[arg(long, default_value_t = 8192)]
         max_bytes: usize,
         #[arg(long)]
         json: bool,
+    },
+    Rg {
+        #[arg(
+            long,
+            help = "accepted for rg muscle memory; file listing is always what this command does"
+        )]
+        files: bool,
+        #[arg(num_args = 0.., help = "rg search roots; defaults to .")]
+        roots: Vec<String>,
+        #[arg(
+            short = 'g',
+            long,
+            help = "case-sensitive glob, repeatable, exactly like rg -g"
+        )]
+        glob: Vec<String>,
+        #[arg(
+            long,
+            help = "case-insensitive glob, repeatable, exactly like rg --iglob"
+        )]
+        iglob: Vec<String>,
         #[arg(long)]
-        case_sensitive: bool,
+        vol: Option<String>,
+        #[arg(long, default_value_t = 500)]
+        max_results: usize,
+        #[arg(long, default_value_t = 8192)]
+        max_bytes: usize,
+        #[arg(long)]
+        json: bool,
     },
     Scan {
         #[arg(long, default_value = "C")]
@@ -76,13 +103,22 @@ enum Cmd {
         usn: i64,
         #[arg(long, default_value = "C")]
         vol: String,
+        #[arg(long, help = "accepted for consistency; since output is always JSON")]
+        json: bool,
     },
     Await {
         #[arg(num_args = 0.., help = "convenience patterns, like rg --iglob (or -g with --case-sensitive)")]
         pattern: Vec<String>,
-        #[arg(short = 'g', long, help = "case-sensitive glob, repeatable, like rg -g")]
+        #[arg(
+            short = 'g',
+            long,
+            help = "case-sensitive glob, repeatable, like rg -g"
+        )]
         glob: Vec<String>,
-        #[arg(long, help = "case-insensitive glob, repeatable, like rg --iglob; wins over -g")]
+        #[arg(
+            long,
+            help = "case-insensitive glob, repeatable, like rg --iglob; wins over -g"
+        )]
         iglob: Vec<String>,
         #[arg(long, default_value = "C")]
         vol: String,
@@ -168,7 +204,9 @@ fn synthetic_index(files: usize, fanout: usize) -> Index {
 
 fn run_index_benchmark(files: usize, fanout: usize, needle: &str, iterations: usize) -> Result<()> {
     if files == 0 || fanout == 0 || iterations == 0 {
-        err_exit(serde_json::json!({"error": "bad_args", "args": ["files", "fanout", "iterations"], "expected": "nonzero"}));
+        err_exit(
+            serde_json::json!({"error": "bad_args", "args": ["files", "fanout", "iterations"], "expected": "nonzero"}),
+        );
     }
     let build_start = std::time::Instant::now();
     let ix = synthetic_index(files, fanout);
@@ -249,7 +287,6 @@ fn run_index_benchmark(files: usize, fanout: usize, needle: &str, iterations: us
     Ok(())
 }
 
-
 fn daemon_phase_error(phase: &str, vol: &str) -> serde_json::Value {
     let kind = if matches!(phase, "read" | "response_parse" | "write") {
         "daemon_unresponsive"
@@ -260,7 +297,10 @@ fn daemon_phase_error(phase: &str, vol: &str) -> serde_json::Value {
 }
 
 fn err_exit(payload: serde_json::Value) -> ! {
-    eprintln!("{}", serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string()));
+    eprintln!(
+        "{}",
+        serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string())
+    );
     std::process::exit(2);
 }
 
@@ -282,8 +322,314 @@ fn compose_groups(
     Ok((globs, iglobs))
 }
 
+fn preprocess_argv() -> Vec<String> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|s| s.as_str()) != Some("find") {
+        return args;
+    }
+    let mut out = args.iter().take(2).cloned().collect::<Vec<_>>();
+    let mut expect_value = false;
+    for arg in args.iter().skip(2) {
+        if expect_value {
+            out.push(arg.clone());
+            expect_value = false;
+            continue;
+        }
+        if matches!(
+            arg.as_str(),
+            "-o" | "-or" | "-a" | "-and" | "!" | "-not" | "(" | ")"
+        ) {
+            err_exit(serde_json::json!({
+                "error": "bad_args",
+                "arg": arg,
+                "expected": "anything's GNU find layer supports only conjunctive name/iname/path/ipath/type/size/mtime/maxdepth predicates",
+            }));
+        }
+        if arg == "-print" {
+            continue;
+        }
+        let mapped = match arg.as_str() {
+            "-name" => "--name",
+            "-iname" => "--iname",
+            "-path" => "--path",
+            "-ipath" => "--ipath",
+            "-type" => "--type",
+            "-size" => "--size",
+            "-mtime" => "--mtime",
+            "-maxdepth" => "--maxdepth",
+            other => other,
+        };
+        expect_value = matches!(
+            mapped,
+            "--name"
+                | "--iname"
+                | "--path"
+                | "--ipath"
+                | "--type"
+                | "--size"
+                | "--mtime"
+                | "--maxdepth"
+                | "--vol"
+                | "--max-results"
+                | "--max-bytes"
+        ) && !arg.contains('=');
+        out.push(mapped.to_string());
+    }
+    out
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SearchMode {
+    Find,
+    Rg,
+}
+
+fn normalize_volume(vol: &str) -> String {
+    vol.trim_end_matches([':', '\\', '/']).to_ascii_uppercase()
+}
+
+fn resolve_roots(
+    inputs: &[String],
+    implicit_display: &str,
+    vol: Option<String>,
+) -> (String, Vec<SearchRoot>) {
+    let cwd = match std::env::current_dir() {
+        Ok(cwd) => cwd,
+        Err(e) => err_exit(serde_json::json!({"error": "cwd", "detail": e.to_string()})),
+    };
+    let implicit = inputs.is_empty();
+    let inputs: Vec<&str> = if implicit {
+        vec!["."]
+    } else {
+        inputs.iter().map(|s| s.as_str()).collect()
+    };
+    let mut roots = Vec::with_capacity(inputs.len());
+    let mut volume = vol.as_deref().map(normalize_volume);
+    for input in inputs {
+        let resolved = resolve_search_root(input, &cwd).unwrap_or_else(|detail| {
+            err_exit(serde_json::json!({
+                "error": "bad_args",
+                "arg": "roots",
+                "expected": "existing file or directory path",
+                "detail": detail,
+            }))
+        });
+        if let Some(selected) = &volume {
+            if *selected != resolved.volume {
+                err_exit(serde_json::json!({
+                    "error": "bad_args",
+                    "arg": "roots",
+                    "expected": "all roots on one indexed volume",
+                    "detail": format!("{} is on {} but {} was selected", input, resolved.volume, selected),
+                }));
+            }
+        } else {
+            volume = Some(resolved.volume.clone());
+        }
+        roots.push(SearchRoot {
+            canonical: resolved.canonical,
+            display: if implicit {
+                implicit_display.to_string()
+            } else {
+                resolved.display
+            },
+            is_dir: resolved.is_dir,
+        });
+    }
+    (volume.unwrap_or_else(|| "C".to_string()), roots)
+}
+
+fn presented_hit(mode: SearchMode, volume: &str, roots: &[SearchRoot], path: &str) -> String {
+    for root in roots {
+        if let Some(hit) = match_search_root(path, root) {
+            return if mode == SearchMode::Rg {
+                hit.presented.replace('/', "\\")
+            } else {
+                hit.presented
+            };
+        }
+    }
+    windows_absolute_path(volume, path)
+}
+
+fn decorate_response(
+    mut resp: serde_json::Value,
+    mode: SearchMode,
+    volume: &str,
+    roots: &[SearchRoot],
+) -> serde_json::Value {
+    let canonical = resp
+        .get("hits")
+        .and_then(|h| h.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut presented = Vec::with_capacity(canonical.len());
+    let mut os_hits = Vec::with_capacity(canonical.len());
+    for hit in &canonical {
+        if let Some(path) = hit.as_str() {
+            presented.push(serde_json::json!(presented_hit(mode, volume, roots, path)));
+            os_hits.push(serde_json::json!(windows_absolute_path(volume, path)));
+        }
+    }
+    resp["volume_hits"] = serde_json::json!(canonical);
+    resp["hits"] = serde_json::json!(presented);
+    resp["os_hits"] = serde_json::json!(os_hits);
+    resp
+}
+
+fn print_daemon_response(
+    resp: serde_json::Value,
+    mode: SearchMode,
+    volume: &str,
+    roots: &[SearchRoot],
+    json: bool,
+) {
+    let resp = decorate_response(resp, mode, volume, roots);
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string())
+        );
+    } else {
+        eprintln!(
+            "total_matches={} query_ms={} health={} (daemon)",
+            resp.get("total_matches")
+                .and_then(|t| t.as_u64())
+                .unwrap_or(0),
+            resp.get("query_ms").and_then(|t| t.as_f64()).unwrap_or(0.0),
+            resp.get("health").and_then(|t| t.as_str()).unwrap_or("?"),
+        );
+        if let Some(hits) = resp.get("hits").and_then(|h| h.as_array()) {
+            for hit in hits {
+                if let Some(path) = hit.as_str() {
+                    println!("{}", path);
+                }
+            }
+        }
+    }
+}
+
+fn run_scoped_search(
+    mode: SearchMode,
+    volume: &str,
+    roots: &[SearchRoot],
+    globs: &[String],
+    iglobs: &[String],
+    find_args: &daemon::FindArgs,
+    max_results: usize,
+    max_bytes: usize,
+    json: bool,
+) -> Result<()> {
+    let mut effective_find_args = find_args.clone();
+    if mode == SearchMode::Rg {
+        effective_find_args.type_ = Some("f".to_string());
+    }
+    match daemon::query_daemon_scoped(
+        volume,
+        globs,
+        iglobs,
+        &effective_find_args,
+        roots,
+        max_results,
+        mode == SearchMode::Rg,
+    ) {
+        Ok(resp) if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
+            print_daemon_response(resp, mode, volume, roots, json);
+            return Ok(());
+        }
+        Ok(resp) => {
+            eprintln!("{}", serde_json::to_string(&resp)?);
+            std::process::exit(2);
+        }
+        Err(phase)
+            if matches!(
+                phase,
+                "connect" | "state_read" | "state_path" | "state_incomplete"
+            ) => {}
+        Err(phase) => err_exit(daemon_phase_error(phase, volume)),
+    }
+
+    let v = anything_ntfs_io::Volume::open(volume)?;
+    let guid = anything_ntfs_io::volume_guid(volume)?;
+    let scan = anything_core::scan::scan_volume(&v, *guid.as_bytes())?;
+    let index = scan.index;
+    let up = scan.upcase;
+    let upcase = |units: &[u16]| up.upcase_units(units);
+    let test: Vec<u16> = (b'a'..=b'z').map(|c| c as u16).collect();
+    let folded = upcase(&test);
+    let ascii_fastpath = folded.iter().zip(b'A'..=b'Z').all(|(f, c)| *f == c as u16);
+    let q = Query {
+        roots: roots.to_vec(),
+        files: true,
+        dirs: true,
+        rg_filters: mode == SearchMode::Rg,
+        volume: Some(volume.trim_end_matches(':').to_uppercase()),
+        ..Default::default()
+    };
+    let predicates = effective_find_args
+        .compile()
+        .map_err(|(_, detail)| anyhow::anyhow!(detail))?;
+    let t0 = std::time::Instant::now();
+    let (hits, total) = index
+        .find_with_predicates(
+            globs,
+            iglobs,
+            &predicates,
+            &q,
+            &upcase,
+            ascii_fastpath,
+            max_results,
+        )
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let query_el = t0.elapsed();
+    let canonical: Vec<String> = hits.iter().map(|h| h.path.clone()).collect();
+    let presented: Vec<String> = canonical
+        .iter()
+        .map(|path| presented_hit(mode, volume, roots, path))
+        .collect();
+    let os_hits: Vec<String> = canonical
+        .iter()
+        .map(|path| windows_absolute_path(volume, path))
+        .collect();
+    let folded = fold(&presented, max_bytes);
+    if json {
+        let out = serde_json::json!({
+            "watermark": scan.outcome.watermark.to_string(),
+            "query_us": query_el.as_micros(),
+            "total_matches": total,
+            "returned": folded.lines.len(),
+            "header_only": folded.header_only,
+            "results": folded.lines,
+            "hits": presented,
+            "os_hits": os_hits,
+            "volume_hits": canonical,
+        });
+        println!("{}", serde_json::to_string(&out)?);
+    } else {
+        eprintln!(
+            "total_matches={} query={}us watermark={}",
+            total,
+            query_el.as_micros(),
+            scan.outcome.watermark
+        );
+        for line in &folded.lines {
+            match line {
+                anything_core::fold::FoldLine::Path(p) => println!("{}", p),
+                anything_core::fold::FoldLine::Group { dir, count } => {
+                    println!(
+                        "{} [{} matches, folded]",
+                        dir.trim_end_matches(['\\', '/']),
+                        count
+                    )
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
-    let args = Args::parse();
+    let args = Args::parse_from(preprocess_argv());
     match args.cmd {
         Cmd::Scan { vol } => {
             let v = anything_ntfs_io::Volume::open(&vol)?;
@@ -332,7 +678,7 @@ fn main() -> Result<()> {
                 Err(phase) => err_exit(daemon_phase_error(phase, &vol)),
             }
         }
-        Cmd::Since { usn, vol } => {
+        Cmd::Since { usn, vol, json: _ } => {
             match daemon::call_daemon(
                 &vol,
                 serde_json::json!({"op": "since", "usn": usn, "vol": vol}),
@@ -358,7 +704,9 @@ fn main() -> Result<()> {
         } => {
             let (globs, iglobs) = compose_groups(&pattern, &glob, &iglob, case_sensitive)?;
             if globs.is_empty() && iglobs.is_empty() {
-                err_exit(serde_json::json!({"error": "bad_args", "arg": "pattern", "expected": "at least one positional pattern, -g/--glob, or --iglob"}));
+                err_exit(
+                    serde_json::json!({"error": "bad_args", "arg": "pattern", "expected": "at least one positional pattern, -g/--glob, or --iglob"}),
+                );
             }
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
             loop {
@@ -395,12 +743,7 @@ fn main() -> Result<()> {
             run_index_benchmark(files, fanout, &needle, iterations)?;
         }
         Cmd::Find {
-            pattern,
-            glob,
-            iglob,
-            vol,
-            ext,
-            prefix,
+            roots,
             name,
             iname,
             path,
@@ -409,12 +752,12 @@ fn main() -> Result<()> {
             size,
             mtime,
             maxdepth,
+            vol,
             max_results,
             max_bytes,
             json,
-            case_sensitive,
         } => {
-            let (globs, iglobs) = compose_groups(&pattern, &glob, &iglob, case_sensitive)?;
+            let (volume, roots) = resolve_roots(&roots, ".", vol);
             let find_args = daemon::FindArgs {
                 name,
                 iname,
@@ -425,117 +768,80 @@ fn main() -> Result<()> {
                 mtime,
                 maxdepth,
             };
-            if globs.is_empty() && iglobs.is_empty() && find_args.is_empty() {
-                err_exit(serde_json::json!({"error": "bad_args", "arg": "pattern", "expected": "at least one positional pattern, -g/--glob, --iglob, or GNU find predicate"}));
-            }
             if let Err((arg, detail)) = find_args.compile() {
-                err_exit(serde_json::json!({"error": "bad_args", "arg": arg, "expected": "GNU find predicate syntax", "detail": detail}));
-            }
-            if ext.is_empty() && prefix.is_none() {
-                match daemon::query_daemon_with_find(&vol, &globs, &iglobs, &find_args, max_results) {
-                    Ok(resp) if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
-                        if json {
-                            println!("{}", serde_json::to_string(&resp)?);
-                        } else {
-                            eprintln!(
-                                "total_matches={} query_ms={} health={} (daemon)",
-                                resp.get("total_matches")
-                                    .and_then(|t| t.as_u64())
-                                    .unwrap_or(0),
-                                resp.get("query_ms").and_then(|t| t.as_f64()).unwrap_or(0.0),
-                                resp.get("health").and_then(|t| t.as_str()).unwrap_or("?"),
-                            );
-                            if let Some(hits) = resp.get("hits").and_then(|h| h.as_array()) {
-                                for h in hits {
-                                    if let Some(p) = h.as_str() {
-                                        println!("{}", p);
-                                    }
-                                }
-                            }
-                        }
-                        return Ok(());
-                    }
-                    Ok(resp) => {
-                        eprintln!("{}", serde_json::to_string(&resp)?);
-                        std::process::exit(2);
-                    }
-                    Err(phase) if matches!(phase, "connect" | "state_read" | "state_path" | "state_incomplete") => {}
-                    Err(phase) => err_exit(daemon_phase_error(phase, &vol)),
-                }
-            }
-            let v = anything_ntfs_io::Volume::open(&vol)?;
-            let guid = anything_ntfs_io::volume_guid(&vol)?;
-            let scan = anything_core::scan::scan_volume(&v, *guid.as_bytes())?;
-            let index = scan.index;
-            let up = scan.upcase;
-            let upcase = |units: &[u16]| up.upcase_units(units);
-            let test: Vec<u16> = (b'a'..=b'z').map(|c| c as u16).collect();
-            let folded = upcase(&test);
-            let ascii_fastpath = folded.iter().zip(b'A'..=b'Z').all(|(f, c)| *f == c as u16);
-
-            let q = Query {
-                exts: if ext.is_empty() {
-                    None
-                } else {
-                    Some(
-                        ext.iter()
-                            .map(|e| upcase(&e.encode_utf16().collect::<Vec<_>>()))
-                            .collect(),
-                    )
-                },
-                path_prefix: prefix
-                    .as_ref()
-                    .map(|p| upcase(&p.encode_utf16().collect::<Vec<_>>())),
-                files: true,
-                dirs: true,
-                ..Default::default()
-            };
-            let predicates = find_args
-                .compile()
-                .map_err(|(_, detail)| anyhow::anyhow!(detail))?;
-            let t0 = std::time::Instant::now();
-            let (hits, total) = index
-                .find_with_predicates(
-                    &globs,
-                    &iglobs,
-                    &predicates,
-                    &q,
-                    &upcase,
-                    ascii_fastpath,
-                    max_results,
-                )
-                .map_err(|e| anyhow::anyhow!(e))?;
-            let query_el = t0.elapsed();
-
-            let paths: Vec<String> = hits.iter().map(|h| h.path.clone()).collect();
-            let folded = fold(&paths, max_bytes);
-
-            if json {
-                let out = serde_json::json!({
-                    "watermark": scan.outcome.watermark.to_string(),
-                                "query_us": query_el.as_micros(),
-                    "total_matches": total,
-                    "returned": folded.lines.len(),
-                    "header_only": folded.header_only,
-                    "results": folded.lines,
-                });
-                println!("{}", serde_json::to_string(&out)?);
-            } else {
-                eprintln!(
-                    "total_matches={} query={}us watermark={}",
-                    total,
-                    query_el.as_micros(),
-                    scan.outcome.watermark
+                err_exit(
+                    serde_json::json!({"error": "bad_args", "arg": arg, "expected": "GNU find predicate syntax", "detail": detail}),
                 );
-                for line in &folded.lines {
-                    match line {
-                        anything_core::fold::FoldLine::Path(p) => println!("{}", p),
-                        anything_core::fold::FoldLine::Group { dir, count } => {
-                            println!("{}\\ [{} matches, folded]", dir.trim_end_matches('\\'), count)
-                        }
-                    }
-                }
             }
+            run_scoped_search(
+                SearchMode::Find,
+                &volume,
+                &roots,
+                &[],
+                &[],
+                &find_args,
+                max_results,
+                max_bytes,
+                json,
+            )?;
+        }
+        Cmd::Rg {
+            files,
+            roots,
+            glob,
+            iglob,
+            vol,
+            max_results,
+            max_bytes,
+            json,
+        } => {
+            if !files {
+                err_exit(serde_json::json!({
+                    "error": "bad_args",
+                    "arg": "--files",
+                    "expected": "anything rg emulates rg --files; pass --files explicitly",
+                }));
+            }
+            let (volume, roots) = resolve_roots(&roots, "", vol);
+            let cwd = match std::env::current_dir() {
+                Ok(cwd) => cwd,
+                Err(e) => err_exit(serde_json::json!({"error": "cwd", "detail": e.to_string()})),
+            };
+            let cwd_root = resolve_search_root(".", &cwd).unwrap_or_else(|detail| {
+                err_exit(serde_json::json!({"error": "cwd", "detail": detail}))
+            });
+            let anchored = glob
+                .iter()
+                .chain(iglob.iter())
+                .any(|pattern| pattern.contains('/'));
+            if anchored && cwd_root.volume != volume {
+                err_exit(serde_json::json!({
+                    "error": "bad_args",
+                    "arg": "glob",
+                    "expected": "anchored rg globs require the search root and cwd to be on the same volume",
+                    "cwd_volume": cwd_root.volume,
+                    "search_volume": volume,
+                }));
+            }
+            let globs: Vec<String> = glob
+                .iter()
+                .map(|pattern| rewrite_rg_glob(pattern, &cwd_root.canonical))
+                .collect();
+            let iglobs: Vec<String> = iglob
+                .iter()
+                .map(|pattern| rewrite_rg_glob(pattern, &cwd_root.canonical))
+                .collect();
+            run_scoped_search(
+                SearchMode::Rg,
+                &volume,
+                &roots,
+                &globs,
+                &iglobs,
+                &daemon::FindArgs::default(),
+                max_results,
+                max_bytes,
+                json,
+            )?;
         }
     }
     Ok(())

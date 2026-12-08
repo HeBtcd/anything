@@ -38,10 +38,7 @@ pub fn parse_standard_information(value: &[u8]) -> Result<StandardInformation> {
         access_time: i64_at(value, 0x18)?,
         file_attributes: u32_at(value, 0x20)?,
         maximum_versions: if value.len() >= 0x28 {
-            Some(u32_at(
-                value,
-                0x24
-            )?)
+            Some(u32_at(value, 0x24)?)
         } else {
             None
         },
@@ -238,17 +235,11 @@ pub fn parse_attribute_list_entries(value: &[u8]) -> Result<Vec<AttributeListEnt
         let name_units = if name_length_chars == 0 {
             Vec::new()
         } else {
-            let byte_len = usize::from(name_length_chars).checked_mul(2).ok_or(
-                ParseError::IntegerOverflow,
-            )?;
-            let name_bytes = slice(
-                entry,
-                usize::from(name_offset),
-                byte_len
-            )
-            .map_err(|_| {
-                ParseError::InvalidAttributePayload
-            })?;
+            let byte_len = usize::from(name_length_chars)
+                .checked_mul(2)
+                .ok_or(ParseError::IntegerOverflow)?;
+            let name_bytes = slice(entry, usize::from(name_offset), byte_len)
+                .map_err(|_| ParseError::InvalidAttributePayload)?;
             utf16_units(name_bytes)?
         };
         entries.push(AttributeListEntry {
@@ -258,10 +249,7 @@ pub fn parse_attribute_list_entries(value: &[u8]) -> Result<Vec<AttributeListEnt
             name_length_chars,
             name_offset,
             lowest_vcn: u64_at(entry, 0x08)?,
-            base_file_reference: FileReference::new(u64_at(
-                entry,
-                0x10
-            )?),
+            base_file_reference: FileReference::new(u64_at(entry, 0x10)?),
             instance: u16_at(entry, 0x18)?,
             name: if name_units.is_empty() && name_length_chars == 0 {
                 None
@@ -410,14 +398,13 @@ fn parse_path_target(
     let print_start = path_buffer_offset
         .checked_add(print_offset)
         .ok_or(ParseError::IntegerOverflow)?;
-    let subst_bytes = slice(data, subst_start, subst_len)
-        .map_err(|_| ParseError::InvalidReparsePoint)?;
-    let print_bytes = slice(data, print_start, print_len)
-        .map_err(|_| ParseError::InvalidReparsePoint)?;
-    let substitute_name_units = utf16_units(subst_bytes)
-        .map_err(|_| ParseError::InvalidReparsePoint)?;
-    let print_name_units = utf16_units(print_bytes)
-        .map_err(|_| ParseError::InvalidReparsePoint)?;
+    let subst_bytes =
+        slice(data, subst_start, subst_len).map_err(|_| ParseError::InvalidReparsePoint)?;
+    let print_bytes =
+        slice(data, print_start, print_len).map_err(|_| ParseError::InvalidReparsePoint)?;
+    let substitute_name_units =
+        utf16_units(subst_bytes).map_err(|_| ParseError::InvalidReparsePoint)?;
+    let print_name_units = utf16_units(print_bytes).map_err(|_| ParseError::InvalidReparsePoint)?;
     let substitute_name = trim_trailing_nul_units(&substitute_name_units);
     let print_name = trim_trailing_nul_units(&print_name_units);
     Ok(ReparseTarget {

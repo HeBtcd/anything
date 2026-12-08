@@ -182,16 +182,10 @@ impl FileRecord {
                 let lo = *slice(&data, replacement_offset, 1)?
                     .first()
                     .ok_or(ParseError::InvalidUsa)?;
-                let hi = *slice(
-                    &data,
-                    replacement_offset + 1,
-                    1
-                )?
-                .first()
-                .ok_or(ParseError::InvalidUsa)?;
-                let first = data
-                    .get_mut(trailer_offset)
+                let hi = *slice(&data, replacement_offset + 1, 1)?
+                    .first()
                     .ok_or(ParseError::InvalidUsa)?;
+                let first = data.get_mut(trailer_offset).ok_or(ParseError::InvalidUsa)?;
                 *first = lo;
                 let second = data
                     .get_mut(trailer_offset + 1)
@@ -395,9 +389,7 @@ where
     let data = record.data();
     let first = usize::from(record.first_attribute_offset);
     if first < record.usa_end || first >= data.len() || !first.is_multiple_of(8) {
-        return Err(ParseError::InvalidAttribute {
-            offset: first,
-        });
+        return Err(ParseError::InvalidAttribute { offset: first });
     }
 
     let used = usize::try_from(record.used_size).unwrap_or(usize::MAX);
@@ -412,9 +404,7 @@ where
     while pos < end {
         let remaining = end - pos;
         if remaining < 4 {
-            return Err(ParseError::InvalidAttribute {
-                offset: pos,
-            });
+            return Err(ParseError::InvalidAttribute { offset: pos });
         }
         let type_code = u32_at(data, pos)?;
         if type_code == 0xffff_ffff {
@@ -423,13 +413,10 @@ where
         }
 
         let attr_len_u32 = u32_at(data, pos + 4)?;
-        let attr_len = usize::try_from(attr_len_u32).map_err(|_| ParseError::InvalidAttribute {
-            offset: pos,
-        })?;
+        let attr_len = usize::try_from(attr_len_u32)
+            .map_err(|_| ParseError::InvalidAttribute { offset: pos })?;
         if attr_len < 0x10 || attr_len % 8 != 0 {
-            return Err(ParseError::InvalidAttribute {
-                offset: pos,
-            });
+            return Err(ParseError::InvalidAttribute { offset: pos });
         }
         let attr_end = pos
             .checked_add(attr_len)
@@ -445,15 +432,11 @@ where
         let attr = slice(data, pos, attr_len)?;
         let non_resident = *slice(attr, 8, 1)?
             .first()
-            .ok_or(ParseError::InvalidAttribute {
-                offset: pos,
-            })?
+            .ok_or(ParseError::InvalidAttribute { offset: pos })?
             != 0;
-        let name_length_chars = *slice(attr, 9, 1)?.first().ok_or(
-            ParseError::InvalidAttribute {
-                offset: pos,
-            },
-        )?;
+        let name_length_chars = *slice(attr, 9, 1)?
+            .first()
+            .ok_or(ParseError::InvalidAttribute { offset: pos })?;
         let name_offset = u16_at(attr, 0x0a)?;
         let flags = u16_at(attr, 0x0c)?;
         let instance = u16_at(attr, 0x0e)?;
@@ -468,17 +451,13 @@ where
                 .ok_or(ParseError::IntegerOverflow)?;
             let name_start = usize::from(name_offset);
             if name_start < fixed_header_len {
-                return Err(ParseError::InvalidAttribute {
-                    offset: pos,
-                });
+                return Err(ParseError::InvalidAttribute { offset: pos });
             }
             let name_end = name_start
                 .checked_add(name_bytes_len)
                 .ok_or(ParseError::IntegerOverflow)?;
             let name_bytes = slice(attr, name_start, name_bytes_len)
-                .map_err(|_| ParseError::InvalidAttribute {
-                    offset: pos,
-                })?;
+                .map_err(|_| ParseError::InvalidAttribute { offset: pos })?;
             name_range = Some((name_start, name_end));
             utf16_units(name_bytes)?
         };
@@ -490,31 +469,23 @@ where
 
         let form = if non_resident {
             if attr_len < 0x40 {
-                return Err(ParseError::InvalidAttribute {
-                    offset: pos,
-                });
+                return Err(ParseError::InvalidAttribute { offset: pos });
             }
             let lowest_vcn = u64_at(attr, 0x10)?;
             let highest_vcn = u64_at(attr, 0x18)?;
             if (highest_vcn as i64) < (lowest_vcn as i64) {
-                return Err(ParseError::InvalidAttribute {
-                    offset: pos,
-                });
+                return Err(ParseError::InvalidAttribute { offset: pos });
             }
             let data_runs_offset = u16_at(attr, 0x20)?;
             if usize::from(data_runs_offset) < fixed_header_len
                 || usize::from(data_runs_offset) > attr_len
             {
-                return Err(ParseError::InvalidAttribute {
-                    offset: pos,
-                });
+                return Err(ParseError::InvalidAttribute { offset: pos });
             }
             if let Some((name_start, name_end)) = name_range {
                 let runs_start = usize::from(data_runs_offset);
                 if name_start < attr_len && runs_start < name_end {
-                    return Err(ParseError::InvalidAttribute {
-                        offset: pos,
-                    });
+                    return Err(ParseError::InvalidAttribute { offset: pos });
                 }
             }
             let compression_unit = u16_at(attr, 0x22)?;
@@ -524,15 +495,11 @@ where
             let has_compression_layout = flags & 0x00ff != 0 || compression_unit != 0;
             let compressed_size = if has_compression_layout && lowest_vcn == 0 {
                 if attr_len < 0x48 || usize::from(data_runs_offset) < 0x48 {
-                    return Err(ParseError::InvalidAttribute {
-                        offset: pos,
-                    });
+                    return Err(ParseError::InvalidAttribute { offset: pos });
                 }
                 if let Some((name_start, _)) = name_range {
                     if name_start < 0x48 {
-                        return Err(ParseError::InvalidAttribute {
-                            offset: pos,
-                        });
+                        return Err(ParseError::InvalidAttribute { offset: pos });
                     }
                 }
                 Some(u64_at(attr, 0x40)?)
@@ -542,7 +509,7 @@ where
             let data_runs = slice(
                 attr,
                 usize::from(data_runs_offset),
-                attr_len - usize::from(data_runs_offset)
+                attr_len - usize::from(data_runs_offset),
             )?;
             AttributeForm::NonResident(NonResidentAttribute {
                 lowest_vcn,
@@ -557,42 +524,30 @@ where
             })
         } else {
             if attr_len < 0x18 {
-                return Err(ParseError::InvalidAttribute {
-                    offset: pos,
-                });
+                return Err(ParseError::InvalidAttribute { offset: pos });
             }
             let value_length = u32_at(attr, 0x10)?;
             let value_offset = u16_at(attr, 0x14)?;
             if usize::from(value_offset) < 0x18 {
-                return Err(ParseError::InvalidAttribute {
-                    offset: pos,
-                });
+                return Err(ParseError::InvalidAttribute { offset: pos });
             }
-            let value_len =
-                usize::try_from(value_length).map_err(|_| ParseError::InvalidAttribute {
-                    offset: pos,
-                })?;
+            let value_len = usize::try_from(value_length)
+                .map_err(|_| ParseError::InvalidAttribute { offset: pos })?;
             let value_start = usize::from(value_offset);
             let value_end = value_start
                 .checked_add(value_len)
                 .ok_or(ParseError::IntegerOverflow)?;
             if value_end > attr_len {
-                return Err(ParseError::InvalidAttribute {
-                    offset: pos,
-                });
+                return Err(ParseError::InvalidAttribute { offset: pos });
             }
             if let Some((name_start, name_end)) = name_range {
                 if value_len != 0 && name_start < value_end && value_start < name_end {
-                    return Err(ParseError::InvalidAttribute {
-                        offset: pos,
-                    });
+                    return Err(ParseError::InvalidAttribute { offset: pos });
                 }
             }
             let indexed_flag = *slice(attr, 0x16, 1)?
                 .first()
-                .ok_or(ParseError::InvalidAttribute {
-                    offset: pos,
-                })?;
+                .ok_or(ParseError::InvalidAttribute { offset: pos })?;
             let value = slice(attr, value_start, value_len)?;
             AttributeForm::Resident(ResidentAttribute {
                 value_length,
@@ -621,9 +576,7 @@ where
     }
 
     if !saw_end_marker {
-        return Err(ParseError::InvalidAttribute {
-            offset: end,
-        });
+        return Err(ParseError::InvalidAttribute { offset: end });
     }
     Ok(())
 }

@@ -190,15 +190,9 @@ pub fn query_ntfs_volume_data(volume: &Volume) -> Result<NtfsVolumeData> {
         });
     }
 
-    let get_u64 = |offset| {
-        read_u64_le(&output, offset).ok_or_else(|| Error::malformed(OP))
-    };
-    let get_i64 = |offset| {
-        read_i64_le(&output, offset).ok_or_else(|| Error::malformed(OP))
-    };
-    let get_u32 = |offset| {
-        read_u32_le(&output, offset).ok_or_else(|| Error::malformed(OP))
-    };
+    let get_u64 = |offset| read_u64_le(&output, offset).ok_or_else(|| Error::malformed(OP));
+    let get_i64 = |offset| read_i64_le(&output, offset).ok_or_else(|| Error::malformed(OP));
+    let get_u32 = |offset| read_u32_le(&output, offset).ok_or_else(|| Error::malformed(OP));
 
     Ok(NtfsVolumeData {
         volume_serial_number: get_u64(0)?,
@@ -231,9 +225,7 @@ pub fn fsctl_get_ntfs_file_record_detailed(volume: &Volume, frn: u64) -> Result<
     let geometry = volume.query_ntfs_volume_data()?;
     let record_len = geometry.bytes_per_file_record_segment as usize;
     if record_len == 0 {
-        return Err(Error::malformed(
-            OP
-        ));
+        return Err(Error::malformed(OP));
     }
 
     let allocation = header_sizeof
@@ -263,16 +255,11 @@ pub fn fsctl_get_ntfs_file_record_detailed(volume: &Volume, frn: u64) -> Result<
         });
     }
     if outcome.bytes_returned > output.len() {
-        return Err(Error::malformed(
-            OP
-        ));
+        return Err(Error::malformed(OP));
     }
 
-    let output_frn = read_u64_le(&output, 0)
-        .ok_or_else(|| Error::malformed(OP))?;
-    let actual_len = read_u32_le(&output, 8)
-        .ok_or_else(|| Error::malformed(OP))?
-        as usize;
+    let output_frn = read_u64_le(&output, 0).ok_or_else(|| Error::malformed(OP))?;
+    let actual_len = read_u32_le(&output, 8).ok_or_else(|| Error::malformed(OP))? as usize;
     if actual_len == 0 {
         return Err(Error::malformed(OP));
     }

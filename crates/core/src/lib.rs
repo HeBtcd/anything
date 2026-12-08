@@ -5,6 +5,7 @@ pub mod index;
 pub mod intern;
 pub mod merge;
 pub mod query;
+pub mod roots;
 pub mod scan;
 pub mod snapshot;
 pub mod tail;

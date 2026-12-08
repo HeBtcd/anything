@@ -18,9 +18,14 @@ pub enum Error {
 
     InvalidGuid(String),
 
-    InvalidInput { operation: &'static str },
+    InvalidInput {
+        operation: &'static str,
+    },
 
-    BufferTooLarge { operation: &'static str, len: usize },
+    BufferTooLarge {
+        operation: &'static str,
+        len: usize,
+    },
 
     TruncatedOutput {
         operation: &'static str,
@@ -28,9 +33,13 @@ pub enum Error {
         returned: usize,
     },
 
-    MalformedOutput { operation: &'static str },
+    MalformedOutput {
+        operation: &'static str,
+    },
 
-    NoProgress { operation: &'static str },
+    NoProgress {
+        operation: &'static str,
+    },
 
     LockPoisoned,
 }

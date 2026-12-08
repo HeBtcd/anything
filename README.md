@@ -21,7 +21,8 @@ Live NTFS volume access (`scan`, `daemon`, `install`, and `find` without a runni
 
 | Command | Behavior |
 | --- | --- |
-| `anything find [pattern...] [-g/--glob <glob>...] [--iglob <glob>...] [--name <fnmatch>...] [--iname <fnmatch>...] [--path <fnmatch>...] [--ipath <fnmatch>...] [--type f|d] [--size <spec>] [--mtime <spec>] [--maxdepth <n>] [--vol <vol=C>] [--ext <ext>...] [--prefix <prefix>] [--max-results <n=500>] [--max-bytes <n=8192>] [--json]` | Queries the running daemon over loopback TCP when no `--ext`/`--prefix` filter is passed; otherwise scans the NTFS volume directly and folds paths. Positional patterns are ripgrep-style `--iglob` globs; `glob`/`iglob` use ripgrep override semantics. GNU find predicates use fnmatch semantics and compose conjunctively |
+| `anything find [root...] [-name <fnmatch>...] [-iname <fnmatch>...] [-path <fnmatch>...] [-ipath <fnmatch>...] [-type f|d] [-size <spec>] [-mtime <spec>] [-maxdepth <n>] [--vol <vol>] [--max-results <n=500>] [--max-bytes <n=8192>] [--json]` | GNU-find-style filename/metadata search. Roots default to `.` relative to the invoking cwd; absolute Windows paths (`C:\...`, `C:/...`) are accepted and canonicalized, so 8.3 short paths work. `maxdepth` and `-path` matching are relative to each starting root, as in GNU find. Supported predicates compose conjunctively; boolean operators are rejected explicitly. Single-dash GNU spellings and double-dash long options both work |
+| `anything rg --files [root...] [-g/--glob <glob>...] [--iglob <glob>...] [--vol <vol>] [--max-results <n=500>] [--max-bytes <n=8192>] [--json]` | ripgrep-style file listing. `--files` is required so the command never masquerades as content search. Roots default to `.` and are paths, not regexes. `-g`/`--iglob` use ripgrep override semantics; slash-containing globs are anchored to the invoking cwd, while basename globs match at any depth. |
 | `anything scan [--vol <vol=C>]` | Scans an NTFS volume MFT and prints JSON scan counters and watermark |
 | `anything daemon [--vol <vol=C>]` | Scans `--vol`, tails its USN journal, and serves loopback TCP JSON requests (`find`, `checkpoint`, `since`, `ping`) using state in `%LOCALAPPDATA%/anything/daemon-<vol>.json` |
 | `anything install` | Self-elevates if needed and registers `anything-daemon-<vol>` scheduled tasks (`onlogon`, highest runlevel) running `anythingd.exe --vol <vol>` for fixed NTFS volumes |
@@ -37,9 +38,13 @@ Live NTFS volume access (`scan`, `daemon`, `install`, and `find` without a runni
 
 | Tool | Arguments |
 | --- | --- |
-| `find` | ripgrep groups (`pattern`/`case_sensitive`, or `glob`/`iglob`) or GNU find predicates (`name`, `iname`, `path`, `ipath`, `type`, `size`, `mtime`, `maxdepth`), plus `volume` (string, default `"C"`) and `limit` (integer >= 1, default `100`) |
+| `find` | GNU find layer: `cwd`, `roots` (default `"."`), `name`/`iname`/`path`/`ipath`/`type`/`size`/`mtime`/`maxdepth`, optional `volume`, and `limit` |
+| `rg` | `rg --files` filename-listing layer: `cwd`, `roots` (default `"."`), `glob`/`iglob`, optional `volume`, and `limit`; never searches content. |
+| `await` | waits for an rg-style `glob`/`iglob` match, with `timeout` seconds |
 | `checkpoint` | `volume` (string, default `"C"`) |
 | `since` | `usn` (required integer), `volume` (string, default `"C"`) |
+
+For MCP `find`/`rg`/`await`, relative roots resolve against the explicit absolute `cwd`; without `cwd` they resolve against the root of the selected volume because an MCP server cannot reliably know the caller's cwd. Structured results use Windows absolute paths in `hits` and volume-local daemon paths in `volume_hits`.
 
 ## Build, Test & Benchmark
 

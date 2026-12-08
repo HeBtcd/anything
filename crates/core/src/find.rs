@@ -463,13 +463,8 @@ impl FindPredicates {
         !self.names.is_empty() || !self.paths.is_empty() || self.maxdepth.is_some()
     }
 
-    pub fn matches_path(&self, path: &str) -> bool {
+    pub fn matches_presented(&self, path: &str, depth: usize) -> bool {
         if let Some(maxdepth) = self.maxdepth {
-            let depth = if path.is_empty() || path == "." {
-                0
-            } else {
-                path.split('/').filter(|part| !part.is_empty()).count()
-            };
             if depth > maxdepth {
                 return false;
             }
@@ -479,6 +474,15 @@ impl FindPredicates {
         }
         let basename = path.rsplit('/').next().unwrap_or(path);
         self.names.iter().all(|pattern| pattern.matches(basename))
+    }
+
+    pub fn matches_path(&self, path: &str) -> bool {
+        let depth = if path.is_empty() || path == "." {
+            0
+        } else {
+            path.split('/').filter(|part| !part.is_empty()).count()
+        };
+        self.matches_presented(path, depth)
     }
 }
 

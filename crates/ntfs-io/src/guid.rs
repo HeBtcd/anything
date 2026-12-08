@@ -126,8 +126,7 @@ pub fn volume_guid_path(letter: &str) -> Result<String> {
         .iter()
         .position(|unit| *unit == 0)
         .ok_or_else(|| Error::malformed(OP))?;
-    String::from_utf16(&output[..len])
-        .map_err(|_| Error::malformed(OP))
+    String::from_utf16(&output[..len]).map_err(|_| Error::malformed(OP))
 }
 
 pub fn volume_guid(letter: &str) -> Result<Uuid> {

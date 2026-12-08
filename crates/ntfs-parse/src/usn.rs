@@ -251,30 +251,22 @@ impl<'a> Iterator for UsnRecordIter<'a> {
         };
         if record_length == 0 {
             self.done = true;
-            return Some(Err(ParseError::InvalidUsnRecord {
-                offset,
-            }));
+            return Some(Err(ParseError::InvalidUsnRecord { offset }));
         }
         let record_len = match usize::try_from(record_length) {
             Ok(v) => v,
             Err(_) => {
                 self.done = true;
-                return Some(Err(ParseError::InvalidUsnRecord {
-                    offset,
-                }));
+                return Some(Err(ParseError::InvalidUsnRecord { offset }));
             }
         };
         if record_len < 8 {
             self.done = true;
-            return Some(Err(ParseError::InvalidUsnRecord {
-                offset,
-            }));
+            return Some(Err(ParseError::InvalidUsnRecord { offset }));
         }
         if !record_len.is_multiple_of(8) {
             self.done = true;
-            return Some(Err(ParseError::InvalidUsnRecord {
-                offset,
-            }));
+            return Some(Err(ParseError::InvalidUsnRecord { offset }));
         }
         if record_len > remaining {
             self.done = true;
@@ -346,9 +338,7 @@ impl<'a> UsnRecordIter<'a> {
         if padded_end <= self.input.len() && padded_end > record_end {
             if let Some(padding) = self.input.get(record_end..padded_end) {
                 if padding.iter().any(|byte| *byte != 0) {
-                    self.pending_error = Some(ParseError::InvalidUsnRecord {
-                        offset: record_end,
-                    });
+                    self.pending_error = Some(ParseError::InvalidUsnRecord { offset: record_end });
                 }
             }
         }
@@ -653,10 +643,9 @@ fn parse_name(
             offset: absolute_offset,
         });
     }
-    let bytes =
-        slice(raw, offset, byte_len).map_err(|_| ParseError::InvalidUsnRecord {
-            offset: absolute_offset,
-        })?;
+    let bytes = slice(raw, offset, byte_len).map_err(|_| ParseError::InvalidUsnRecord {
+        offset: absolute_offset,
+    })?;
     utf16_units(bytes).map_err(|_| ParseError::InvalidUsnRecord {
         offset: absolute_offset,
     })

@@ -24,17 +24,26 @@ pub enum ParseError {
 
     InvalidFileRecord,
 
-    InvalidAttribute { offset: usize },
+    InvalidAttribute {
+        offset: usize,
+    },
 
     InvalidAttributePayload,
 
-    InvalidDataRun { offset: usize },
+    InvalidDataRun {
+        offset: usize,
+    },
 
-    InvalidUsnRecord { offset: usize },
+    InvalidUsnRecord {
+        offset: usize,
+    },
 
     InvalidReparsePoint,
 
-    InvalidUpcaseLength { length: usize, expected: usize },
+    InvalidUpcaseLength {
+        length: usize,
+        expected: usize,
+    },
 
     IntegerOverflow,
 }

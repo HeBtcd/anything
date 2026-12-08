@@ -27,9 +27,7 @@ pub fn decode(input: &[u8]) -> Result<Vec<DataRun>> {
             needed: 1,
             available: input.len(),
         })?;
-        pos = pos
-            .checked_add(1)
-            .ok_or(ParseError::IntegerOverflow)?;
+        pos = pos.checked_add(1).ok_or(ParseError::IntegerOverflow)?;
 
         if header == 0 {
             break;
@@ -164,9 +162,7 @@ fn reject_overlapping_extents(runs: &[DataRun]) -> Result<()> {
         let previous = pair[0];
         let next = pair[1];
         if next.0 < previous.1 {
-            return Err(ParseError::InvalidDataRun {
-                offset: 0,
-            });
+            return Err(ParseError::InvalidDataRun { offset: 0 });
         }
     }
     Ok(())
