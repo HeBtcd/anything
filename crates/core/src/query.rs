@@ -635,7 +635,18 @@ impl Index {
             }
             out.sort_unstable();
             out.dedup();
-            if need_names && out.len() > 100_000 {
+            // Bitset-vs-direct decision by exact arithmetic, no measured
+            // constants. Both strategies run the same per-item kernel:
+            // an allocation-free ASCII scan when possible, the allocating
+            // upcase fallback for non-ASCII names. Because the kernels
+            // match, per-item costs scale together on any hardware, and
+            // the only question is how many items each strategy visits:
+            // the bitset scans every unique interned name on the volume
+            // exactly once, direct comparison visits every scan-input
+            // candidate. The bitset therefore pays off iff the scan input
+            // outnumbers the volume's unique names — both counts exact
+            // and known here, so the rule carries no tuned constant.
+            if need_names && out.len() > self.names.len() {
                 build_bits(&mut bits);
             }
             out
@@ -684,6 +695,64 @@ impl Index {
             }
             true
         };
+        // Allocation-free per-candidate name check for the small-scan case.
+        // `scratch` is reused across candidates within one thread chunk, so
+        // the ASCII fastpath performs zero heap allocations — the same kernel
+        // shape as `match_bitset`'s scan. Non-ASCII names fall back to the
+        // allocating upcase path, mirroring what `match_bitset` itself does
+        // for non-compressed names, so both scan strategies pay the same
+        // per-item cost for them.
+        let direct_name_matches = |nid: u32, scratch: &mut Vec<u16>| -> bool {
+            scratch.clear();
+            self.names.write_units(nid, scratch);
+            let ascii_only = ascii_fastpath && scratch.iter().all(|&c| c < 128);
+            if ascii_only {
+                let fold = |c: u16| if (97..=122).contains(&c) { c - 32 } else { c };
+                if let Some(sub) = &q.name_substring {
+                    if scratch.len() < sub.len() {
+                        return false;
+                    }
+                    let hit = scratch
+                        .windows(sub.len())
+                        .any(|w| w.iter().zip(sub.iter()).all(|(&c, &n)| fold(c) == n));
+                    if !hit {
+                        return false;
+                    }
+                }
+                if let Some(exts) = &q.exts {
+                    let len = scratch.len();
+                    let ok = exts.iter().any(|ext| {
+                        len > ext.len()
+                            && scratch[len - ext.len()..]
+                                .iter()
+                                .zip(ext.iter())
+                                .all(|(&c, &n)| fold(c) == n)
+                            && scratch[len - ext.len() - 1] == '.' as u16
+                    });
+                    if !ok {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            let uname = upcase(scratch);
+            if let Some(sub) = &q.name_substring {
+                if !contains_subslice(&uname, sub) {
+                    return false;
+                }
+            }
+            if let Some(exts) = &q.exts {
+                let ok = exts.iter().any(|ext| {
+                    uname.len() > ext.len()
+                        && uname[uname.len() - ext.len()..] == ext[..]
+                        && uname[uname.len() - ext.len() - 1] == '.' as u16
+                });
+                if !ok {
+                    return false;
+                }
+            }
+            true
+        };
 
         let nthreads = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -695,6 +764,7 @@ impl Index {
             let mut matched: Vec<(usize, usize)> = Vec::new();
             let mut root_cache: std::collections::HashMap<(u32, u32), bool> =
                 std::collections::HashMap::new();
+            let mut name_scratch: Vec<u16> = Vec::new();
             for &slot in slots {
                 let node = &nodes[slot];
                 if !node.flags.contains(NodeFlags::IN_USE) {
@@ -720,7 +790,14 @@ impl Index {
                     let Some(link) = self.link_of(slot, link_idx) else {
                         continue;
                     };
-                    if !name_matches(link.name) {
+                    let name_ok = if !need_names {
+                        true
+                    } else if bits.is_empty() {
+                        direct_name_matches(link.name, &mut name_scratch)
+                    } else {
+                        name_matches(link.name)
+                    };
+                    if !name_ok {
                         continue;
                     }
                     if let Some(slots) = root_slots {
