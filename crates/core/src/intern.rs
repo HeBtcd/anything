@@ -274,6 +274,32 @@ impl Interner {
         false
     }
 
+    /// Exact number of candidates the rarest trigram of this needle would
+    /// verify — the dominant cost of the postings scan path. Returns 0 when
+    /// any trigram is absent (the query can match nothing). Returns None
+    /// when trigram acceleration cannot apply — non-ASCII needle or shorter
+    /// than three units — in which case the postings path degenerates to
+    /// scanning every unique interned name.
+    pub fn rarest_trigram_postings_len(&self, needle_up: &[u16]) -> Option<usize> {
+        if !needle_up.iter().all(|u| *u < 128) {
+            return None;
+        }
+        let trigrams = Self::ascii_trigrams(needle_up);
+        if trigrams.is_empty() {
+            return None;
+        }
+        let mut best: Option<usize> = None;
+        for trigram in trigrams {
+            match self.trigram_postings.get(&trigram) {
+                None => return Some(0),
+                Some(postings) => {
+                    best = Some(best.map_or(postings.len(), |b| b.min(postings.len())));
+                }
+            }
+        }
+        best
+    }
+
     pub fn match_bitset_ascii_needle(&self, needle_up: &[u16]) -> Option<Vec<u64>> {
         if !needle_up.iter().all(|u| *u < 128) {
             return None;

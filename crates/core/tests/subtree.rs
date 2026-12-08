@@ -85,3 +85,35 @@ fn hardlink_second_parent_also_enumerates() {
     assert_eq!(under_a, vec![6, 7, 8]);
     assert_eq!(ix.subtree_slots(9), vec![9]);
 }
+
+#[test]
+fn subtree_size_counts_match_enumeration() {
+    let ix = fixture();
+    for slot in [5usize, 6, 7, 8, 9] {
+        assert_eq!(
+            ix.subtree_size(slot),
+            ix.subtree_slots(slot).len(),
+            "slot {slot}"
+        );
+    }
+}
+
+#[test]
+fn subtree_size_tracks_rename_and_delete() {
+    let mut ix = fixture();
+    // move b(7) with x.txt(8) from a(6) to c(9)
+    ix.apply_event(&event(10, 7, 6, "b", EventKind::RenameOld, FILE_ATTRIBUTE_DIRECTORY));
+    ix.apply_event(&event(11, 7, 9, "b", EventKind::RenameNew, FILE_ATTRIBUTE_DIRECTORY));
+    assert_eq!(ix.subtree_size(6), ix.subtree_slots(6).len());
+    assert_eq!(ix.subtree_size(9), ix.subtree_slots(9).len());
+    assert_eq!(ix.subtree_size(5), ix.subtree_slots(5).len());
+    // delete x.txt(8)
+    ix.apply_event(&event(12, 8, 7, "x.txt", EventKind::Delete, 0));
+    for slot in [5usize, 6, 7, 9] {
+        assert_eq!(
+            ix.subtree_size(slot),
+            ix.subtree_slots(slot).len(),
+            "slot {slot} after delete"
+        );
+    }
+}

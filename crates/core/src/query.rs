@@ -628,7 +628,30 @@ impl Index {
                     })
             };
         };
-        let scan_input: Vec<usize> = if let Some(roots) = enumerated_roots {
+        // Routing for rooted selective queries, decided by exact counts.
+        // The subtree strategy visits every slot beneath the roots: exact
+        // cost is the augmented descendant count. The postings strategy
+        // verifies the rarest trigram's candidate list — exact length known
+        // from the interner — or, when trigrams cannot apply, scans every
+        // unique interned name. Both counts are exact runtime values; near
+        // the crossover either choice costs the same, so the rule carries
+        // no tuned constant. Root membership of postings candidates is
+        // filtered per candidate inside the scan loop either way.
+        let subtree_size: usize = match enumerated_roots {
+            Some(roots) => roots.iter().map(|&r| self.subtree_size(r)).sum(),
+            None => 0,
+        };
+        let postings_cost = if need_names {
+            q.name_substring
+                .as_ref()
+                .and_then(|sub| self.names.rarest_trigram_postings_len(sub))
+                .unwrap_or_else(|| self.names.len())
+        } else {
+            0
+        };
+        let use_postings =
+            need_names && enumerated_roots.is_some() && subtree_size > postings_cost;
+        let scan_input: Vec<usize> = if let Some(roots) = enumerated_roots.filter(|_| !use_postings) {
             let mut out = Vec::new();
             for &root in roots {
                 out.extend(self.subtree_slots(root));

@@ -119,6 +119,15 @@ pub struct Index {
     name_first_slot: Vec<u32>,
     name_extra_slots: std::collections::HashMap<u32, Vec<u32>>,
     children: std::collections::HashMap<u32, Vec<u32>>,
+    /// Descendant count per slot, excluding the slot itself; subtree size of
+    /// a root is `desc_count[root] + 1`. Maintained incrementally: every link
+    /// add/remove propagates the child's current subtree weight along the
+    /// ancestor chain, so counts are exact regardless of the order records
+    /// arrive in. Multi-parent hard links are counted once per parent, and
+    /// counts may drift across torn orphan sequences — both are sound for
+    /// the only consumer, which is query routing that never affects result
+    /// correctness, just the choice of scan input.
+    desc_count: Vec<u32>,
 }
 
 impl Index {
@@ -133,24 +142,71 @@ impl Index {
             name_first_slot: Vec::new(),
             name_extra_slots: std::collections::HashMap::new(),
             children: std::collections::HashMap::new(),
+            desc_count: Vec::new(),
         }
     }
 
     fn children_add(&mut self, parent: u32, slot: u32) {
+        if parent == slot {
+            // The volume root's self-link is not a parent-child edge.
+            return;
+        }
         let list = self.children.entry(parent).or_default();
         if !list.contains(&slot) {
             list.push(slot);
+            let weight = self.subtree_weight(slot) as i64;
+            self.propagate_weight(parent, weight);
+        }
+    }
+
+    /// Subtree weight of `slot`: itself plus everything currently beneath it.
+    fn subtree_weight(&self, slot: u32) -> u32 {
+        self.desc_count.get(slot as usize).copied().unwrap_or(0) + 1
+    }
+
+    /// Exact subtree size of a root slot, counting the root itself.
+    pub fn subtree_size(&self, slot: usize) -> usize {
+        self.desc_count.get(slot).copied().unwrap_or(0) as usize + 1
+    }
+
+    /// Add `delta` to the descendant count of every ancestor of the parent
+    /// chain starting at `cur`, inclusive. Chain walking follows first links
+    /// exactly like path resolution does, stops at the root self-link, and is
+    /// depth-capped against corruption cycles.
+    fn propagate_weight(&mut self, cur: u32, delta: i64) {
+        let mut cur = cur as usize;
+        for _ in 0..1024 {
+            if cur >= self.nodes.len() {
+                return;
+            }
+            let count = &mut self.desc_count[cur];
+            *count = count.saturating_add_signed(delta as i32);
+            let links = self.links_of(cur);
+            match links.first() {
+                None => return,
+                Some(parent_link) if parent_link.parent as usize == cur => return,
+                Some(parent_link) => cur = parent_link.parent as usize,
+            }
         }
     }
 
     fn children_remove(&mut self, parent: u32, slot: u32) {
+        if parent == slot {
+            return;
+        }
+        let mut removed = false;
         if let Some(list) = self.children.get_mut(&parent) {
             if let Some(pos) = list.iter().position(|&s| s == slot) {
                 list.swap_remove(pos);
+                removed = true;
             }
             if list.is_empty() {
                 self.children.remove(&parent);
             }
+        }
+        if removed {
+            let weight = self.subtree_weight(slot) as i64;
+            self.propagate_weight(parent, -weight);
         }
     }
 
@@ -199,6 +255,7 @@ impl Index {
     fn ensure_slot(&mut self, slot: usize) {
         if slot >= self.nodes.len() {
             self.nodes.resize(slot + 1, Node::default());
+            self.desc_count.resize(slot + 1, 0);
         }
     }
 
@@ -503,6 +560,7 @@ impl Index {
             self.children_remove(link.parent, slot as u32);
         }
         self.nodes[slot] = Node::default();
+        self.desc_count[slot] = 0;
         self.extra_links.remove(&(slot as u32));
         self.reparse_tags.remove(&(slot as u32));
     }
