@@ -290,20 +290,24 @@ fn serve_conn(stream: TcpStream, shared: Arc<Shared>) -> Result<()> {
     while reader.read_line(&mut line)? > 0 {
         let resp = handle_request(&line, &shared);
         line.clear();
-        writer.write_all(resp.as_bytes())?;
-        writer.write_all(b"\n")?;
+        writer.write_all(&resp)?;
         writer.flush()?;
     }
     Ok(())
 }
 
-fn handle_request(line: &str, shared: &Arc<Shared>) -> String {
+fn handle_request(line: &str, shared: &Arc<Shared>) -> Vec<u8> {
+    fn framed(resp: String) -> Vec<u8> {
+        let mut out = resp.into_bytes();
+        out.push(b'\n');
+        out
+    }
     let req: serde_json::Value = match serde_json::from_str(line) {
         Ok(v) => v,
-        Err(e) => return err_json_with("bad_json", serde_json::json!({"column": e.column()})),
+        Err(e) => return framed(err_json_with("bad_json", serde_json::json!({"column": e.column()}))),
     };
     if req.get("token").and_then(|t| t.as_str()) != Some(shared.token.as_str()) {
-        return err_json("unauthorized");
+        return framed(err_json("unauthorized"));
     }
     match req.get("op").and_then(|o| o.as_str()) {
         Some("find") => {
@@ -385,23 +389,23 @@ fn handle_request(line: &str, shared: &Arc<Shared>) -> String {
             };
             let pattern = match parse_strings(&req, "pattern") {
                 Ok(v) => v,
-                Err(()) => return bad_patterns(),
+                Err(()) => return framed(bad_patterns()),
             };
             let group_g = match parse_strings(&req, "glob") {
                 Ok(v) => v,
-                Err(()) => return bad_patterns(),
+                Err(()) => return framed(bad_patterns()),
             };
             let group_i = match parse_strings(&req, "iglob") {
                 Ok(v) => v,
-                Err(()) => return bad_patterns(),
+                Err(()) => return framed(bad_patterns()),
             };
             let roots = match parse_roots(&req) {
                 Ok(roots) => roots,
                 Err(()) => {
-                    return bad_arg(
+                    return framed(bad_arg(
                         "roots",
                         "non-empty array of {canonical, display, is_dir} objects",
-                    )
+                    ))
                 }
             };
             let mut find_args = FindArgs::default();
@@ -414,7 +418,7 @@ fn handle_request(line: &str, shared: &Arc<Shared>) -> String {
                 *target = match parse_strings(&req, key) {
                     Ok(Some(values)) => values,
                     Ok(None) => Vec::new(),
-                    Err(()) => return bad_arg(key, "string or array of strings"),
+                    Err(()) => return framed(bad_arg(key, "string or array of strings")),
                 };
             }
             for (key, target) in [
@@ -424,20 +428,20 @@ fn handle_request(line: &str, shared: &Arc<Shared>) -> String {
             ] {
                 *target = match parse_scalar(&req, key) {
                     Ok(value) => value,
-                    Err(()) => return bad_arg(key, "string"),
+                    Err(()) => return framed(bad_arg(key, "string")),
                 };
             }
             find_args.maxdepth = match req.get("maxdepth") {
                 None | Some(serde_json::Value::Null) => None,
                 Some(value) => match value.as_u64() {
                     Some(depth) => Some(depth as usize),
-                    None => return bad_arg("maxdepth", "integer>=0"),
+                    None => return framed(bad_arg("maxdepth", "integer>=0")),
                 },
             };
             let predicates = match find_args.compile() {
                 Ok(predicates) => predicates,
                 Err((arg, detail)) => {
-                    return err_json_with(
+                    return framed(err_json_with(
                         "bad_args",
                         serde_json::json!({
                             "op": "find",
@@ -445,19 +449,19 @@ fn handle_request(line: &str, shared: &Arc<Shared>) -> String {
                             "expected": "GNU find predicate syntax",
                             "detail": detail,
                         }),
-                    );
+                    ));
                 }
             };
             let grouped = group_g.is_some() || group_i.is_some();
             if grouped && pattern.is_some() {
-                return err_json_with(
+                return framed(err_json_with(
                     "bad_args",
                     serde_json::json!({
                         "op": "find",
                         "arg": "pattern",
                         "expected": "pattern/case_sensitive cannot be combined with glob/iglob",
                     }),
-                );
+                ));
             }
             let case_insensitive = !req
                 .get("case_sensitive")
@@ -472,7 +476,7 @@ fn handle_request(line: &str, shared: &Arc<Shared>) -> String {
                     (patterns, Vec::new())
                 }
             } else if find_args.is_empty() && roots.is_empty() {
-                return bad_patterns();
+                return framed(bad_patterns());
             } else {
                 (Vec::new(), Vec::new())
             };
@@ -503,7 +507,7 @@ fn handle_request(line: &str, shared: &Arc<Shared>) -> String {
             ) {
                 Ok(result) => result,
                 Err(detail) => {
-                    return err_json_with(
+                    return framed(err_json_with(
                         "bad_args",
                         serde_json::json!({
                             "op": "find",
@@ -511,36 +515,51 @@ fn handle_request(line: &str, shared: &Arc<Shared>) -> String {
                             "expected": "ripgrep --iglob patterns",
                             "detail": detail,
                         }),
-                    );
+                    ));
                 }
             };
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let usn = *shared.usn.read().unwrap();
             let health = *shared.health.read().unwrap();
-            let paths: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
-            serde_json::json!({
+            // Hits travel as a NUL-delimited binary block after the metadata
+            // line, never inside the JSON tree. NUL cannot appear in an NTFS
+            // name, so the framing needs no escaping and neither side pays
+            // per-hit JSON string construction or parsing. `hits_bytes` is
+            // the exact byte length of the block because the connection is
+            // kept alive for further requests.
+            let mut blob = Vec::new();
+            for hit in &hits {
+                blob.extend_from_slice(hit.path.as_bytes());
+                blob.push(0);
+            }
+            let meta = serde_json::json!({
                 "ok": true,
                 "total_matches": total,
-                "hits": paths,
+                "hits_bytes": blob.len(),
                 "watermark": { "journal_id": shared.journal_id, "usn": usn },
                 "health": health,
                 "query_ms": elapsed_ms,
             })
-            .to_string()
+            .to_string();
+            let mut out = meta.into_bytes();
+            out.push(b'\n');
+            out.extend_from_slice(&blob);
+            return out;
         }
         Some("checkpoint") => {
             let usn = *shared.usn.read().unwrap();
-            serde_json::json!({
+            let body = serde_json::json!({
                 "ok": true,
                 "watermark": { "journal_id": shared.journal_id, "usn": usn },
                 "health": *shared.health.read().unwrap(),
                 "skipped": *shared.skipped.read().unwrap(),
             })
-            .to_string()
+            .to_string();
+            framed(body)
         }
-        Some("since") => handle_since(&req, shared),
-        Some("ping") => serde_json::json!({"ok": true}).to_string(),
-        _ => err_json("unknown_op"),
+        Some("since") => framed(handle_since(&req, shared)),
+        Some("ping") => framed(serde_json::json!({"ok": true}).to_string()),
+        _ => framed(err_json("unknown_op")),
     }
 }
 
@@ -721,10 +740,24 @@ fn os_error_fields(e: &anything_ntfs_io::Error) -> serde_json::Value {
     }
 }
 
+/// Daemon response: the small JSON metadata header plus the hits decoded
+/// from the NUL-delimited binary block that follows it. Hits never enter a
+/// serde JSON tree on either side of the wire.
+pub struct DaemonResponse {
+    pub meta: serde_json::Value,
+    pub hits: Vec<String>,
+}
+
+impl DaemonResponse {
+    pub fn get(&self, key: &str) -> Option<&serde_json::Value> {
+        self.meta.get(key)
+    }
+}
+
 pub fn call_daemon(
     volspec: &str,
     mut req: serde_json::Value,
-) -> std::result::Result<serde_json::Value, &'static str> {
+) -> std::result::Result<DaemonResponse, &'static str> {
     let sf = state_file(volspec).map_err(|_| "state_path")?;
     let state: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(sf).map_err(|_| "state_read")?)
@@ -749,7 +782,23 @@ pub fn call_daemon(
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line).map_err(|_| "read")?;
-    serde_json::from_str(&line).map_err(|_| "response_parse")
+    let meta: serde_json::Value = serde_json::from_str(&line).map_err(|_| "response_parse")?;
+    let hits_bytes = meta
+        .get("hits_bytes")
+        .and_then(|h| h.as_u64())
+        .unwrap_or(0) as usize;
+    let mut hits = Vec::new();
+    if hits_bytes > 0 {
+        use std::io::Read as _;
+        let mut blob = vec![0u8; hits_bytes];
+        reader.read_exact(&mut blob).map_err(|_| "read")?;
+        hits = blob
+            .split(|b| *b == 0)
+            .filter(|piece| !piece.is_empty())
+            .map(|piece| String::from_utf8_lossy(piece).into_owned())
+            .collect();
+    }
+    Ok(DaemonResponse { meta, hits })
 }
 
 pub fn query_daemon(
@@ -757,7 +806,7 @@ pub fn query_daemon(
     globs: &[String],
     iglobs: &[String],
     limit: usize,
-) -> std::result::Result<serde_json::Value, &'static str> {
+) -> std::result::Result<DaemonResponse, &'static str> {
     query_daemon_with_find(volspec, globs, iglobs, &FindArgs::default(), limit)
 }
 
@@ -809,19 +858,19 @@ pub fn query_daemon_with_find(
     iglobs: &[String],
     find_args: &FindArgs,
     limit: usize,
-) -> std::result::Result<serde_json::Value, &'static str> {
+) -> std::result::Result<DaemonResponse, &'static str> {
     call_daemon(volspec, find_request(globs, iglobs, find_args, limit))
 }
 
 pub fn query_daemon_scoped(
     volspec: &str,
     globs: &[String],
-    iglobs: &[String],
+        iglobs: &[String],
     find_args: &FindArgs,
     roots: &[SearchRoot],
     limit: usize,
     rg_filters: bool,
-) -> std::result::Result<serde_json::Value, &'static str> {
+) -> std::result::Result<DaemonResponse, &'static str> {
     call_daemon(
         volspec,
         find_request_with_roots(globs, iglobs, find_args, roots, limit, rg_filters),
@@ -887,7 +936,26 @@ mod tests {
     fn request(shared: &Arc<Shared>, value: serde_json::Value) -> serde_json::Value {
         let mut value = value;
         value["token"] = serde_json::json!("t");
-        serde_json::from_str(&handle_request(&value.to_string(), shared)).expect("response json")
+        let raw = handle_request(&value.to_string(), shared);
+        let newline = raw
+            .iter()
+            .position(|b| *b == b'\n')
+            .expect("header newline");
+        let mut meta: serde_json::Value =
+            serde_json::from_slice(&raw[..newline]).expect("response json");
+        let hits_bytes = meta
+            .get("hits_bytes")
+            .and_then(|h| h.as_u64())
+            .unwrap_or(0) as usize;
+        let blob = &raw[newline + 1..];
+        assert_eq!(blob.len(), hits_bytes, "framing length must be exact");
+        let hits: Vec<serde_json::Value> = blob
+            .split(|b| *b == 0)
+            .filter(|piece| !piece.is_empty())
+            .map(|piece| serde_json::json!(String::from_utf8_lossy(piece).into_owned()))
+            .collect();
+        meta["hits"] = serde_json::json!(hits);
+        meta
     }
 
     #[test]

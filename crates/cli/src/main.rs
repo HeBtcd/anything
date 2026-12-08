@@ -452,43 +452,29 @@ fn presented_hit(mode: SearchMode, volume: &str, roots: &[SearchRoot], path: &st
     windows_absolute_path(volume, path)
 }
 
-fn decorate_response(
-    mut resp: serde_json::Value,
-    mode: SearchMode,
-    volume: &str,
-    roots: &[SearchRoot],
-) -> serde_json::Value {
-    let canonical = resp
-        .get("hits")
-        .and_then(|h| h.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let mut presented = Vec::with_capacity(canonical.len());
-    let mut os_hits = Vec::with_capacity(canonical.len());
-    for hit in &canonical {
-        if let Some(path) = hit.as_str() {
-            presented.push(serde_json::json!(presented_hit(mode, volume, roots, path)));
-            os_hits.push(serde_json::json!(windows_absolute_path(volume, path)));
-        }
-    }
-    resp["volume_hits"] = serde_json::json!(canonical);
-    resp["hits"] = serde_json::json!(presented);
-    resp["os_hits"] = serde_json::json!(os_hits);
-    resp
-}
-
 fn print_daemon_response(
-    resp: serde_json::Value,
+    resp: daemon::DaemonResponse,
     mode: SearchMode,
     volume: &str,
     roots: &[SearchRoot],
     json: bool,
 ) {
-    let resp = decorate_response(resp, mode, volume, roots);
     if json {
+        // Structured output is the rare path; the plain CLI path below is
+        // the hot one and never materializes parallel hit arrays.
+        let mut presented = Vec::with_capacity(resp.hits.len());
+        let mut os_hits = Vec::with_capacity(resp.hits.len());
+        for path in &resp.hits {
+            presented.push(serde_json::json!(presented_hit(mode, volume, roots, path)));
+            os_hits.push(serde_json::json!(windows_absolute_path(volume, path)));
+        }
+        let mut meta = resp.meta.clone();
+        meta["volume_hits"] = serde_json::json!(resp.hits);
+        meta["hits"] = serde_json::json!(presented);
+        meta["os_hits"] = serde_json::json!(os_hits);
         println!(
             "{}",
-            serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string())
+            serde_json::to_string(&meta).unwrap_or_else(|_| "{}".to_string())
         );
     } else {
         eprintln!(
@@ -499,12 +485,11 @@ fn print_daemon_response(
             resp.get("query_ms").and_then(|t| t.as_f64()).unwrap_or(0.0),
             resp.get("health").and_then(|t| t.as_str()).unwrap_or("?"),
         );
-        if let Some(hits) = resp.get("hits").and_then(|h| h.as_array()) {
-            for hit in hits {
-                if let Some(path) = hit.as_str() {
-                    println!("{}", path);
-                }
-            }
+        use std::io::Write as _;
+        let stdout = std::io::stdout();
+        let mut out = std::io::BufWriter::new(stdout.lock());
+        for path in &resp.hits {
+            let _ = writeln!(out, "{}", presented_hit(mode, volume, roots, path));
         }
     }
 }
@@ -538,7 +523,7 @@ fn run_scoped_search(
             return Ok(());
         }
         Ok(resp) => {
-            eprintln!("{}", serde_json::to_string(&resp)?);
+            eprintln!("{}", serde_json::to_string(&resp.meta)?);
             std::process::exit(2);
         }
         Err(phase)
@@ -674,7 +659,7 @@ fn main() -> Result<()> {
         }
         Cmd::Checkpoint { vol } => {
             match daemon::call_daemon(&vol, serde_json::json!({"op": "checkpoint"})) {
-                Ok(resp) => println!("{}", serde_json::to_string(&resp)?),
+                Ok(resp) => println!("{}", serde_json::to_string(&resp.meta)?),
                 Err(phase) => err_exit(daemon_phase_error(phase, &vol)),
             }
         }
@@ -685,9 +670,9 @@ fn main() -> Result<()> {
             ) {
                 Ok(resp) => {
                     if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) {
-                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                        println!("{}", serde_json::to_string_pretty(&resp.meta)?);
                     } else {
-                        eprintln!("{}", serde_json::to_string_pretty(&resp)?);
+                        eprintln!("{}", serde_json::to_string_pretty(&resp.meta)?);
                         std::process::exit(2);
                     }
                 }

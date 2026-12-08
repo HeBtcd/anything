@@ -125,7 +125,27 @@ fn connect_daemon(vol: &str, mut req: Value) -> Result<Value, String> {
     reader
         .read_line(&mut line)
         .map_err(|_| "read".to_string())?;
-    serde_json::from_str(&line).map_err(|_| "response_parse".to_string())
+    let mut meta: Value = serde_json::from_str(&line).map_err(|_| "response_parse".to_string())?;
+    // Hits arrive as a NUL-delimited binary block after the metadata line;
+    // re-inject them so downstream code sees the same shape as before.
+    let hits_bytes = meta
+        .get("hits_bytes")
+        .and_then(|h| h.as_u64())
+        .unwrap_or(0) as usize;
+    if hits_bytes > 0 {
+        use std::io::Read as _;
+        let mut blob = vec![0u8; hits_bytes];
+        reader
+            .read_exact(&mut blob)
+            .map_err(|_| "read".to_string())?;
+        let hits: Vec<Value> = blob
+            .split(|b| *b == 0)
+            .filter(|piece| !piece.is_empty())
+            .map(|piece| json!(String::from_utf8_lossy(piece).into_owned()))
+            .collect();
+        meta["hits"] = json!(hits);
+    }
+    Ok(meta)
 }
 
 fn call_daemon(vol: &str, req: Value) -> Result<Value, String> {
