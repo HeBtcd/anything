@@ -615,7 +615,6 @@ fn run_scoped_search(
         use std::io::Write as _;
         let stdout = std::io::stdout();
         let mut out = stdout.lock();
-        let mut buf: Vec<u8> = Vec::with_capacity(1 << 20);
         let streamed = daemon::query_daemon_scoped_streaming(
             volume,
             globs,
@@ -624,23 +623,22 @@ fn run_scoped_search(
             roots,
             max_results,
             mode == SearchMode::Rg,
-            &mut |hit: &[u8]| {
-                // Bytes arrive already in presentation form: the daemon
-                // applies the transform inside parallel materialization,
-                // so the consumer is a pure pass-through.
-                buf.extend_from_slice(hit);
-                buf.push(b'\n');
-                if buf.len() >= (1 << 20) {
-                    let _ = out.write_all(&buf);
-                    buf.clear();
+            &mut |frame: &mut [u8]| {
+                // Hits inside the frame are NUL-separated presentation
+                // bytes; printing wants newline-separated. The substitution
+                // is one-for-one and position-independent — hit boundaries
+                // never matter, so conversion happens in place and the frame
+                // goes straight to stdout. No per-hit work exists.
+                for b in frame.iter_mut() {
+                    if *b == 0 {
+                        *b = b'\n';
+                    }
                 }
+                let _ = out.write_all(frame);
             },
         );
         match streamed {
             Ok(meta) if meta.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
-                if !buf.is_empty() {
-                    let _ = out.write_all(&buf);
-                }
                 let _ = out.flush();
                 if cli_timing {
                     eprintln!("cli: streamed_wall={:?}", tc0.elapsed());

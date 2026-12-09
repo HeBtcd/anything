@@ -19,7 +19,15 @@ fn main() {
         mtime: None,
         maxdepth: None,
     };
-    for round in 0..3 {
+    for round in 0..6 {
+        // A/B alternation within one process: even rounds run with the
+        // materialize prefetch disabled, odd rounds enabled, so machine
+        // noise hits both arms equally and the comparison is honest.
+        if round % 2 == 0 {
+            unsafe { std::env::set_var("MAT_NO_PF", "1") };
+        } else {
+            unsafe { std::env::remove_var("MAT_NO_PF") };
+        }
         let q = anything_core::query::Query {
             roots: std::env::var_os("PROBE_ROOT").map(|r| {
                 vec![anything_core::query::SearchRoot {
@@ -59,8 +67,9 @@ fn main() {
             )
             .expect("query");
         println!(
-            "round {}: stream_wall {:?} total {} bytes {} chunks {}",
+            "round {} [{}]: stream_wall {:?} total {} bytes {} chunks {}",
             round,
+            if round % 2 == 0 { "no-pf" } else { "pf" },
             t0.elapsed(),
             total,
             bytes,

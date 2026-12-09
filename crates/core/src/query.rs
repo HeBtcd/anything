@@ -720,6 +720,7 @@ impl Index {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn scan_matches(
         &self,
         q: &Query,
@@ -729,6 +730,7 @@ impl Index {
         path_filter: Option<&(dyn Fn(&str, bool) -> bool + Sync)>,
         root_slots: Option<&[usize]>,
         pre_path_filter: Option<&(dyn Fn(usize, usize) -> bool + Sync)>,
+        stream_sink: Option<&mut dyn FnMut(&[u8])>,
     ) -> (usize, Vec<(usize, usize)>, usize) {
         let phase_timing = std::env::var_os("ANYTHING_PHASE_TIMING").is_some();
         let t0 = std::time::Instant::now();
@@ -1044,6 +1046,187 @@ impl Index {
 
         let t1 = std::time::Instant::now();
         let scan_input_len = scan_input.len();
+        // Fused scan-materialize pipeline: each worker scans its contiguous
+        // input span in sub-chunks and materializes each sub-chunk's matches
+        // immediately, while the nodes it just scanned are still cache-warm —
+        // the separate scan-then-materialize phases re-touch the same nodes
+        // after the scan pass has evicted them. Frames stream to the caller's
+        // sink through a coordinator that re-emits in strict scan order, so
+        // output bytes are identical to the phased pipeline by construction.
+        if let Some(sink) = stream_sink {
+            let mat = |chunk: &[(usize, usize)],
+                       arena: &mut Vec<u8>,
+                       dir_cache: &mut std::collections::HashMap<
+                           usize,
+                           Option<(u32, u32)>,
+                           FxBuildHasher,
+                       >,
+                       chain_scratch: &mut Vec<usize>,
+                       scratch: &mut Vec<u16>|
+             -> (Vec<u8>, usize) {
+                let mut buf: Vec<u8> = Vec::with_capacity(chunk.len() * 48);
+                let mut canon: Vec<u8> = Vec::with_capacity(256);
+                let mut dropped = 0usize;
+                for &(slot, link_idx) in chunk {
+                    let target: &mut Vec<u8> = if q.present_mode.is_some() {
+                        canon.clear();
+                        &mut canon
+                    } else {
+                        &mut buf
+                    };
+                    if self
+                        .path_into_buf(slot, link_idx, arena, dir_cache, chain_scratch, scratch, target)
+                        .is_some()
+                    {
+                        if let Some(mode) = q.present_mode {
+                            let canon_str = String::from_utf8_lossy(&canon);
+                            present_hit_into(
+                                mode,
+                                q.volume.as_deref().unwrap_or(""),
+                                &q.roots,
+                                &canon_str,
+                                &mut buf,
+                            );
+                        }
+                        buf.push(0);
+                    } else {
+                        dropped += 1;
+                    }
+                }
+                (buf, dropped)
+            };
+            // hit count is derivable: kept hits minus drops — computed at
+            // call sites cheaply, no byte scanning needed.
+            if nthreads <= 1 || scan_input.len() < 16_000 {
+                let (total, matched) = scan_slots(&scan_input);
+                let mut arena: Vec<u8> = Vec::with_capacity(1 << 20);
+                let mut dir_cache = new_dir_arena_cache();
+                let mut chain_scratch: Vec<usize> = Vec::with_capacity(32);
+                let mut scratch: Vec<u16> = Vec::with_capacity(64);
+                let (buf, drops) = mat(
+                    &matched,
+                    &mut arena,
+                    &mut dir_cache,
+                    &mut chain_scratch,
+                    &mut scratch,
+                );
+                sink(&buf);
+                let scan_ns = t1.elapsed().as_nanos() as u64;
+                LAST_PHASES.with(|c| c.set((0, scan_ns, 0, scan_input_len as u64)));
+                return (total.saturating_sub(drops), Vec::<(usize, usize)>::new(), scan_input_len);
+            }
+            const SUBS_PER_WORKER: usize = 4;
+            let fused_chunk_len = scan_input.len().div_ceil(nthreads);
+            // Dense global frame sequence: worker w's frame count follows
+            // deterministically from the span arithmetic, so each frame is
+            // tagged with its global position and the coordinator reorders
+            // with a plain running counter — no per-worker keying pitfalls.
+            let sub_count_of = |t: usize, scan_len: usize| -> usize {
+                let start = t * fused_chunk_len;
+                if start >= scan_len {
+                    return 0;
+                }
+                let end = (start + fused_chunk_len).min(scan_len);
+                let span = end - start;
+                let sub_len = span.div_ceil(SUBS_PER_WORKER).max(1);
+                span.div_ceil(sub_len)
+            };
+            let scan_len = scan_input.len();
+            let global_base = |t: usize| -> usize {
+                (0..t).map(|w| sub_count_of(w, scan_len)).sum()
+            };
+            let (tx, rx) =
+                std::sync::mpsc::channel::<(usize, Vec<u8>, usize, usize, usize)>();
+            std::thread::scope(|s| {
+                for t in 0..nthreads {
+                    let start = t * fused_chunk_len;
+                    if start >= scan_input.len() {
+                        break;
+                    }
+                    let end = (start + fused_chunk_len).min(scan_input.len());
+                    let scan = &scan_slots;
+                    let input = &scan_input;
+                    let txw = tx.clone();
+                    let matref = &mat;
+                    s.spawn(move || {
+                        let mut arena: Vec<u8> = Vec::with_capacity(1 << 20);
+                        let mut dir_cache = new_dir_arena_cache();
+                        let mut chain_scratch: Vec<usize> = Vec::with_capacity(32);
+                        let mut scratch: Vec<u16> = Vec::with_capacity(64);
+                        let span = &input[start..end];
+                        let sub_len = span.len().div_ceil(SUBS_PER_WORKER).max(1);
+                        let mut accumulated = 0usize;
+                        for (sub, sub_input) in span.chunks(sub_len).enumerate() {
+                            let (sub_total, sub_matched) = scan(sub_input);
+                            // The match limit is global across scan order:
+                            // workers enumerate contiguous spans in order, so
+                            // a worker keeps matches only while its own
+                            // accumulated count leaves room — same truncation
+                            // arithmetic the phased merge performs.
+                            let room = limit.saturating_sub(accumulated);
+                            let keep = sub_matched.len().min(room);
+                            accumulated += sub_matched.len();
+                            let (buf, drops) = mat(
+                                &sub_matched[..keep],
+                                &mut arena,
+                                &mut dir_cache,
+                                &mut chain_scratch,
+                                &mut scratch,
+                            );
+                            let frame_hits = keep.saturating_sub(drops);
+                            let _ = txw.send((
+                                global_base(t) + sub,
+                                buf,
+                                drops,
+                                sub_total,
+                                frame_hits,
+                            ));
+                        }
+                    });
+                }
+                drop(tx);
+                let mut pending: std::collections::BTreeMap<usize, (Vec<u8>, usize, usize, usize)> =
+                    std::collections::BTreeMap::new();
+                let mut next = 0usize;
+                let mut drops_total = 0usize;
+                let mut total = 0usize;
+                let mut emitted_hits = 0usize;
+                while let Ok((seq, buf, drops, sub_total, frame_hits)) = rx.recv() {
+                    pending.insert(seq, (buf, drops, sub_total, frame_hits));
+                    while let Some((buf, drops, sub_total, frame_hits)) = pending.remove(&next) {
+                        // The match limit is global in scan order; workers
+                        // truncate only locally. The coordinator enforces the
+                        // global bound, byte-scanning for NULs only in the
+                        // one boundary frame where it actually binds.
+                        if emitted_hits + frame_hits <= limit {
+                            sink(&buf);
+                            emitted_hits += frame_hits;
+                        } else if emitted_hits < limit {
+                            let room = limit - emitted_hits;
+                            let mut seen = 0usize;
+                            let mut cut = buf.len();
+                            for (i, &b) in buf.iter().enumerate() {
+                                if b == 0 {
+                                    seen += 1;
+                                    if seen == room {
+                                        cut = i + 1;
+                                        break;
+                                    }
+                                }
+                            }
+                            sink(&buf[..cut]);
+                            emitted_hits += room;
+                        }
+                        drops_total += drops;
+                        total += sub_total;
+                        next += 1;
+                    }
+                }
+                let scan_ns = t1.elapsed().as_nanos() as u64;
+                LAST_PHASES.with(|c| c.set((0, scan_ns, 0, scan_input_len as u64)));
+                return (total.saturating_sub(drops_total), Vec::<(usize, usize)>::new(), scan_input_len);
+            });
+        }
         let (mut total, matched) = if nthreads <= 1 || scan_input.len() < 16_000 {
             scan_slots(&scan_input)
         } else {
@@ -1118,6 +1301,7 @@ impl Index {
             path_filter,
             root_slots,
             pre_path_filter,
+            None,
         );
         let t2 = std::time::Instant::now();
         // Hits are emitted in scan order, not sorted by path. Neither GNU
@@ -1403,11 +1587,16 @@ impl Index {
         let nthreads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1);
-        let work = |chunk: &[(usize, usize)]| -> (Vec<u8>, usize) {
-            let mut arena: Vec<u8> = Vec::with_capacity(1 << 20);
-            let mut dir_cache = new_dir_arena_cache();
-            let mut chain_scratch: Vec<usize> = Vec::with_capacity(32);
-            let mut scratch: Vec<u16> = Vec::with_capacity(64);
+        let work = |chunk: &[(usize, usize)],
+                    arena: &mut Vec<u8>,
+                    dir_cache: &mut std::collections::HashMap<
+                        usize,
+                        Option<(u32, u32)>,
+                        FxBuildHasher,
+                    >,
+                    chain_scratch: &mut Vec<usize>,
+                    scratch: &mut Vec<u16>|
+         -> (Vec<u8>, usize) {
             let mut buf: Vec<u8> = Vec::with_capacity(chunk.len() * 48);
             let mut canon: Vec<u8> = Vec::with_capacity(256);
             let mut dropped = 0usize;
@@ -1418,7 +1607,7 @@ impl Index {
                 } else {
                     &mut buf
                 };
-                if self.path_into_buf(slot, link_idx, &mut arena, &mut dir_cache, &mut chain_scratch, &mut scratch, target).is_some() {
+                if self.path_into_buf(slot, link_idx, arena, dir_cache, chain_scratch, scratch, target).is_some() {
                     if let Some(mode) = q.present_mode {
                         let canon_str = String::from_utf8_lossy(&canon);
                         present_hit_into(
@@ -1437,7 +1626,17 @@ impl Index {
             (buf, dropped)
         };
         if nthreads <= 1 || matched.len() < 4_000 {
-            let (buf, drops) = work(matched);
+            let mut arena: Vec<u8> = Vec::with_capacity(1 << 20);
+            let mut dir_cache = new_dir_arena_cache();
+            let mut chain_scratch: Vec<usize> = Vec::with_capacity(32);
+            let mut scratch: Vec<u16> = Vec::with_capacity(64);
+            let (buf, drops) = work(
+                matched,
+                &mut arena,
+                &mut dir_cache,
+                &mut chain_scratch,
+                &mut scratch,
+            );
             write_chunk(&buf);
             return (drops, buf.len());
         }
@@ -1464,8 +1663,22 @@ impl Index {
                 let txw = tx.clone();
                 let wref = &work;
                 s.spawn(move || {
+                    // Scratch state is per-worker, not per-sub-chunk: the
+                    // directory memo survives sub-chunk boundaries inside
+                    // the worker's contiguous span, and the arena allocator
+                    // warms once instead of four times.
+                    let mut arena: Vec<u8> = Vec::with_capacity(1 << 20);
+                    let mut dir_cache = new_dir_arena_cache();
+                    let mut chain_scratch: Vec<usize> = Vec::with_capacity(32);
+                    let mut scratch: Vec<u16> = Vec::with_capacity(64);
                     for (offset, chunk) in group.into_iter().enumerate() {
-                        let (buf, drops) = wref(chunk);
+                        let (buf, drops) = wref(
+                            chunk,
+                            &mut arena,
+                            &mut dir_cache,
+                            &mut chain_scratch,
+                            &mut scratch,
+                        );
                         let _ = txw.send((start_idx + offset, buf, drops));
                     }
                 });
@@ -1758,6 +1971,25 @@ impl Index {
             Some(root_slots_vec.as_slice())
         };
         if let Some(buf) = blob_out {
+            if let Some(sink) = stream_sink {
+                // Fused pipeline: scan_matches streams materialized frames
+                // through the sink as scanning progresses and returns the
+                // drop-adjusted total directly.
+                let tm = std::time::Instant::now();
+                let (total, _matched, _len) = self.scan_matches(
+                    &effective_q,
+                    upcase,
+                    ascii_fastpath,
+                    limit,
+                    path_filter,
+                    root_slots,
+                    pre_path_filter,
+                    Some(&mut *sink),
+                );
+                set_last_materialize(tm.elapsed().as_nanos() as u64);
+                let _ = buf;
+                return Ok((Vec::new(), total));
+            }
             let (mut total, matched, _len) = self.scan_matches(
                 &effective_q,
                 upcase,
@@ -1766,17 +1998,9 @@ impl Index {
                 path_filter,
                 root_slots,
                 pre_path_filter,
+                None,
             );
-            if let Some(sink) = stream_sink {
-                let tm = std::time::Instant::now();
-                let (drops, _bytes) =
-                    self.materialize_blob_streaming(&matched, &effective_q, upcase, sink);
-                set_last_materialize(tm.elapsed().as_nanos() as u64);
-                total = total.saturating_sub(drops);
-                let _ = buf;
-            } else {
-                self.materialize_blob(&matched, &effective_q, upcase, &mut total, buf);
-            }
+            self.materialize_blob(&matched, &effective_q, upcase, &mut total, buf);
             return Ok((Vec::new(), total));
         }
         Ok(self.find_fast_with_path_filter(

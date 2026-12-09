@@ -546,6 +546,32 @@ fn handle_request(
                 let mut hits_bytes = 0usize;
                 let mut write_ns = 0u128;
                 let phase = std::env::var_os("ANYTHING_PHASE_TIMING").is_some();
+                // Decouple transport from compute: the coordinator thread
+                // would otherwise serialize TCP backpressure into the query
+                // engine, so writes could never overlap with the scan and
+                // materialize work happening on the workers. A bounded
+                // channel keeps catastrophic backpressure intact (a stalled
+                // client still throttles production) while absorbing the
+                // transient burst imbalance in the common case.
+                let writer_pair = writer.try_clone().ok().map(|mut ws| {
+                    let (wtx, wrx) =
+                        std::sync::mpsc::sync_channel::<Vec<u8>>(32);
+                    let handle = std::thread::spawn(move || {
+                        let mut ok = true;
+                        while let Ok(chunk) = wrx.recv() {
+                            let len = (chunk.len() as u32).to_le_bytes();
+                            if ws.write_all(&len).is_err()
+                                || ws.write_all(&chunk).is_err()
+                            {
+                                ok = false;
+                                while wrx.recv().is_ok() {}
+                                break;
+                            }
+                        }
+                        ok
+                    });
+                    (wtx, handle)
+                });
                 let result = {
                     let mut sink = |chunk: &[u8]| {
                         if write_failed {
@@ -554,13 +580,15 @@ fn handle_request(
                         if chunk.is_empty() {
                             return;
                         }
-                        let len = (chunk.len() as u32).to_le_bytes();
-                        // Unconditional: a handful of Instant reads per query
-                        // is noise, and gating this on the phase env meant
-                        // production telemetry always reported zero blocking.
                         let tw = std::time::Instant::now();
-                        let failed = writer.write_all(&len).is_err()
-                            || writer.write_all(chunk).is_err();
+                        let failed = match &writer_pair {
+                            Some((wtx, _)) => wtx.send(chunk.to_vec()).is_err(),
+                            None => {
+                                let len = (chunk.len() as u32).to_le_bytes();
+                                writer.write_all(&len).is_err()
+                                    || writer.write_all(chunk).is_err()
+                            }
+                        };
                         write_ns += tw.elapsed().as_nanos();
                         if failed {
                             write_failed = true;
@@ -583,6 +611,19 @@ fn handle_request(
                     Ok(total) => total,
                     Err(_) => 0,
                 };
+                // Drain the writer thread: close the channel, then wait for
+                // the transport to flush whatever the engine outran. The join
+                // time is the honest write-block cost of the query — it is
+                // exactly the overlap the decoupling failed to hide.
+                if let Some((wtx, handle)) = writer_pair {
+                    drop(wtx);
+                    let tj = std::time::Instant::now();
+                    let thread_ok = handle.join().unwrap_or(false);
+                    write_ns += tj.elapsed().as_nanos();
+                    if !thread_ok {
+                        write_failed = true;
+                    }
+                }
                 if write_failed {
                     return Vec::new();
                 }
@@ -1035,7 +1076,7 @@ pub fn query_daemon_scoped_streaming(
     roots: &[SearchRoot],
     limit: usize,
     rg_filters: bool,
-    on_hit: &mut dyn FnMut(&[u8]),
+    on_frame: &mut dyn FnMut(&mut [u8]),
 ) -> std::result::Result<serde_json::Value, &'static str> {
     let mut req = find_request_with_roots(globs, iglobs, find_args, roots, limit, rg_filters);
     req["present"] = serde_json::json!(if rg_filters { "rg" } else { "find" });
@@ -1075,7 +1116,6 @@ pub fn query_daemon_scoped_streaming(
     let streaming = meta.get("stream").is_some();
     use std::io::Read as _;
     if streaming {
-        let mut carry: Vec<u8> = Vec::new();
         loop {
             let mut len_buf = [0u8; 4];
             reader.read_exact(&mut len_buf).map_err(|_| "read")?;
@@ -1089,17 +1129,11 @@ pub fn query_daemon_scoped_streaming(
             if got != len {
                 return Err("read");
             }
-            carry.extend_from_slice(&buf);
-            let mut start = 0usize;
-            for (i, b) in carry.iter().enumerate() {
-                if *b == 0 {
-                    if i > start {
-                        on_hit(&carry[start..i]);
-                    }
-                    start = i + 1;
-                }
-            }
-            carry.drain(..start);
+            // Frame-level delivery: hits inside the frame are NUL-separated
+            // presentation bytes, and the consumer's newline conversion is a
+            // position-independent byte substitution — no per-hit splitting,
+            // copying, or scanning needed anywhere in the pipeline.
+            on_frame(&mut buf);
         }
         let mut trailer = String::new();
         reader.read_line(&mut trailer).map_err(|_| "read")?;
@@ -1117,7 +1151,6 @@ pub fn query_daemon_scoped_streaming(
         .and_then(|h| h.as_u64())
         .unwrap_or(0) as usize;
     if hits_bytes > 0 {
-        let mut carry: Vec<u8> = Vec::new();
         let mut chunk = vec![0u8; 1 << 20];
         let mut remaining = hits_bytes;
         while remaining > 0 {
@@ -1127,17 +1160,7 @@ pub fn query_daemon_scoped_streaming(
                 return Err("read");
             }
             remaining -= n;
-            carry.extend_from_slice(&chunk[..n]);
-            let mut start = 0usize;
-            for (i, b) in carry.iter().enumerate() {
-                if *b == 0 {
-                    if i > start {
-                        on_hit(&carry[start..i]);
-                    }
-                    start = i + 1;
-                }
-            }
-            carry.drain(..start);
+            on_frame(&mut chunk[..n]);
         }
     }
     Ok(meta)
