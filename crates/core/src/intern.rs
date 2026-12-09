@@ -102,6 +102,15 @@ impl Interner {
             slot = (slot + 1) & self.mask;
         }
         let id = self.spans.len() as u32;
+        if self.buf.len() + units.len() * 2 + 1 > self.buf.capacity() {
+            let need = units.len() * 2 + 1;
+            self.buf
+                .reserve_exact(need.max(self.buf.len() / 8).max(1024));
+        }
+        if self.spans.len() == self.spans.capacity() {
+            self.spans
+                .reserve_exact((self.spans.len() / 8).max(256));
+        }
         let start = self.buf.len() as u32;
         let ascii = units.iter().all(|u| *u < 128);
         let flag = if ascii {

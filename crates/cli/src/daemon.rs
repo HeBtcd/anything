@@ -722,6 +722,12 @@ fn handle_request(
                 total += bytes;
                 map.insert(name.to_string(), serde_json::json!(bytes));
             }
+            let (live, dense_len, dense_cap, free_pending, slot_map_len) = ix.dense_stats();
+            map.insert("live_nodes".to_string(), serde_json::json!(live));
+            map.insert("dense_len".to_string(), serde_json::json!(dense_len));
+            map.insert("dense_capacity".to_string(), serde_json::json!(dense_cap));
+            map.insert("free_pending".to_string(), serde_json::json!(free_pending));
+            map.insert("slot_map_len".to_string(), serde_json::json!(slot_map_len));
             // Self private bytes via psapi: the fragmentation verdict is
             // private_bytes versus the structural sum, not either alone.
             #[repr(C)]

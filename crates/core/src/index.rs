@@ -168,7 +168,8 @@ pub struct Index {
     usn_overrides: std::collections::HashMap<u32, i64>,
     name_first_slot: Vec<u32>,
     name_extra_slots: std::collections::HashMap<u32, Vec<u32>>,
-    children: std::collections::HashMap<u32, Vec<u32>, FxBuildHasher>,
+    children_first2: std::collections::HashMap<u32, [u32; 2], FxBuildHasher>,
+    children_extra: std::collections::HashMap<u32, Vec<u32>, FxBuildHasher>,
     /// Dense-slot indirection. `slot_map` is indexed by MFT record number
     /// and holds the dense node index or NONE; `nodes` only ever holds
     /// records that exist, so free MFT records cost 4 bytes here instead
@@ -204,7 +205,8 @@ impl Index {
             usn_overrides: std::collections::HashMap::new(),
             name_first_slot: Vec::new(),
             name_extra_slots: std::collections::HashMap::new(),
-            children: std::collections::HashMap::with_hasher(FxBuildHasher::default()),
+            children_first2: std::collections::HashMap::with_hasher(FxBuildHasher::default()),
+            children_extra: std::collections::HashMap::with_hasher(FxBuildHasher::default()),
             slot_map: Vec::new(),
             dense_recno: Vec::new(),
             free_dense: Vec::new(),
@@ -224,17 +226,61 @@ impl Index {
         self.slot_map.reserve_exact(total_records);
     }
 
+    /// Iterate a directory's child slots. Storage is split: the first two
+    /// children sit inline in the entry, the rest overflow into a side vec
+    /// — iteration order is therefore not insertion order, which is sound
+    /// because every consumer treats the adjacency as a set.
+    pub fn children_iter(&self, parent: u32) -> impl Iterator<Item = u32> + '_ {
+        let pair = self.children_first2.get(&parent);
+        let extra = self.children_extra.get(&parent);
+        let first = pair.into_iter().flat_map(|p| {
+            let c0 = p[0];
+            let c1 = p[1];
+            [Some(c0), (c1 != u32::MAX).then_some(c1)]
+                .into_iter()
+                .flatten()
+        });
+        first.chain(extra.into_iter().flatten().copied())
+    }
+
+    pub fn children_len(&self, parent: u32) -> usize {
+        let mut n = 0;
+        if let Some(pair) = self.children_first2.get(&parent) {
+            n += 1 + (pair[1] != u32::MAX) as usize;
+        }
+        if let Some(extra) = self.children_extra.get(&parent) {
+            n += extra.len();
+        }
+        n
+    }
+
     fn children_add(&mut self, parent: u32, slot: u32) {
         if parent == slot {
             // The volume root's self-link is not a parent-child edge.
             return;
         }
-        let list = self.children.entry(parent).or_default();
-        if !list.contains(&slot) {
-            list.push(slot);
-            let weight = self.subtree_weight(slot) as i64;
-            self.propagate_weight(parent, weight);
+        if !self.children_first2.contains_key(&parent) {
+            self.children_first2.insert(parent, [slot, u32::MAX]);
+        } else {
+            let pair = self.children_first2.get_mut(&parent).unwrap();
+            if pair[0] == slot || pair[1] == slot {
+                return;
+            }
+            if pair[1] == u32::MAX {
+                pair[1] = slot;
+            } else {
+                let extra = self.children_extra.entry(parent).or_default();
+                if extra.contains(&slot) {
+                    return;
+                }
+                if extra.len() == extra.capacity() {
+                    extra.reserve_exact((extra.len() / 4).max(1));
+                }
+                extra.push(slot);
+            }
         }
+        let weight = self.subtree_weight(slot) as i64;
+        self.propagate_weight(parent, weight);
     }
 
     /// Subtree weight of `slot`: itself plus everything currently beneath it.
@@ -273,14 +319,48 @@ impl Index {
             return;
         }
         let mut removed = false;
-        if let Some(list) = self.children.get_mut(&parent) {
-            if let Some(pos) = list.iter().position(|&s| s == slot) {
-                list.swap_remove(pos);
+        let mut drop_first = false;
+        let mut drop_extra = false;
+        if let Some(pair) = self.children_first2.get_mut(&parent) {
+            if pair[0] == slot || pair[1] == slot {
                 removed = true;
+                let promote = self
+                    .children_extra
+                    .get_mut(&parent)
+                    .and_then(|v| v.pop());
+                if pair[0] == slot {
+                    pair[0] = pair[1];
+                }
+                match promote {
+                    Some(p) => pair[1] = p,
+                    None => pair[1] = u32::MAX,
+                }
+                if pair[0] == u32::MAX {
+                    drop_first = true;
+                }
+            } else if let Some(extra) = self.children_extra.get_mut(&parent) {
+                if let Some(pos) = extra.iter().position(|&s| s == slot) {
+                    extra.swap_remove(pos);
+                    removed = true;
+                }
+                if extra.is_empty() {
+                    drop_extra = true;
+                }
             }
-            if list.is_empty() {
-                self.children.remove(&parent);
-            }
+        }
+        if self
+            .children_extra
+            .get(&parent)
+            .is_some_and(|v| v.is_empty())
+        {
+            self.children_extra.remove(&parent);
+        }
+        if drop_extra {
+            self.children_extra.remove(&parent);
+        }
+        if drop_first {
+            self.children_first2.remove(&parent);
+            self.children_extra.remove(&parent);
         }
         if removed {
             let weight = self.subtree_weight(slot) as i64;
@@ -334,13 +414,14 @@ impl Index {
             .map(|n| n.get())
             .unwrap_or(1);
         if nthreads > 1 && cap >= 32_768 {
-            if let Some(first_level) = self.children.get(&(root as u32)) {
+            if self.children_len(root as u32) > 0 {
                 // Seed two levels deep when the first is shallow: one giant
                 // branch (WinSxS) would otherwise floor the balance no
                 // matter how well the seeds are packed.
+                let first_level: Vec<u32> = self.children_iter(root as u32).collect();
                 let mut seeds: Vec<u32> = Vec::new();
                 let mut expanded: Vec<u32> = Vec::new();
-                for &c in first_level.iter() {
+                for &c in &first_level {
                     if let Some(prune) = prune {
                         if self.nodes[c as usize].flags.contains(NodeFlags::IS_DIR)
                             && prune(c as usize)
@@ -348,16 +429,14 @@ impl Index {
                             continue;
                         }
                     }
-                    if let Some(grand) = self.children.get(&c) {
-                        if grand.len() >= 2 {
-                            // The child itself is nobody's seed once its
-                            // subtree is enumerated through the grandchildren
-                            // — mark it directly or it would vanish from the
-                            // output.
-                            expanded.push(c);
-                            seeds.extend_from_slice(grand);
-                            continue;
-                        }
+                    if self.children_len(c) >= 2 {
+                        // The child itself is nobody's seed once its
+                        // subtree is enumerated through the grandchildren
+                        // — mark it directly or it would vanish from the
+                        // output.
+                        expanded.push(c);
+                        seeds.extend(self.children_iter(c));
+                        continue;
                     }
                     seeds.push(c);
                 }
@@ -407,7 +486,7 @@ impl Index {
                             if my_seeds.is_empty() {
                                 continue;
                             }
-                            let children = &self.children;
+                            let index = self;
                             handles.push(s.spawn(move || {
                                 let mut seen = vec![0u64; words];
                                 let mut stack: Vec<usize> =
@@ -428,10 +507,8 @@ impl Index {
                                         }
                                     }
                                     *word |= bit;
-                                    if let Some(list) = children.get(&(slot as u32)) {
-                                        for &child in list {
-                                            stack.push(child as usize);
-                                        }
+                                    for child in index.children_iter(slot as u32) {
+                                        stack.push(child as usize);
                                     }
                                 }
                                 seen
@@ -474,10 +551,8 @@ impl Index {
                 }
             }
             *word |= bit;
-            if let Some(list) = self.children.get(&(slot as u32)) {
-                for &child in list {
-                    stack.push(child as usize);
-                }
+            for child in self.children_iter(slot as u32) {
+                stack.push(child as usize);
             }
         }
         // Emit in ascending slot order directly from the bitset: callers
@@ -517,6 +592,11 @@ impl Index {
                 return existing as usize;
             }
         } else {
+            if recno + 1 > self.slot_map.capacity() {
+                let need = recno + 1 - self.slot_map.len();
+                self.slot_map
+                    .reserve_exact(need.max(self.slot_map.len() / 8).max(256));
+            }
             self.slot_map.resize(recno + 1, u32::MAX);
         }
         let dense = if self.free_head < self.free_dense.len() {
@@ -529,6 +609,12 @@ impl Index {
             self.usn_overrides.remove(&(d as u32));
             d
         } else {
+            if self.nodes.len() == self.nodes.capacity() {
+                let add = (self.nodes.len() / 8).max(256);
+                self.nodes.reserve_exact(add);
+                self.desc_count.reserve_exact(add);
+                self.dense_recno.reserve_exact(add);
+            }
             self.nodes.push(Node::default());
             self.desc_count.push(0);
             self.dense_recno.push(0);
@@ -633,6 +719,11 @@ impl Index {
         for slots in self.name_extra_slots.values_mut() {
             slots.shrink_to_fit();
         }
+        self.children_first2.shrink_to_fit();
+        self.children_extra.shrink_to_fit();
+        for list in self.children_extra.values_mut() {
+            list.shrink_to_fit();
+        }
     }
 
 
@@ -641,11 +732,12 @@ impl Index {
     /// rather than estimate.
     pub fn memory_breakdown(&self) -> Vec<(&'static str, usize)> {
         let children_data: usize = self
-            .children
+            .children_extra
             .values()
             .map(|v| v.capacity() * 4)
             .sum();
-        let children_shell: usize = self.children.len() * (4 + 24 + 8);
+        let children_shell: usize = self.children_first2.len() * (4 + 8 + 8)
+            + self.children_extra.len() * (4 + 24 + 8);
         vec![
             ("nodes", self.nodes.capacity() * std::mem::size_of::<Node>()),
             ("interner", self.names.heap_bytes()),
@@ -689,6 +781,21 @@ impl Index {
             .iter()
             .filter(|n| n.flags.contains(NodeFlags::IN_USE))
             .count()
+    }
+
+    pub fn dense_stats(&self) -> (usize, usize, usize, usize, usize) {
+        let live = self
+            .nodes
+            .iter()
+            .filter(|n| n.flags.contains(NodeFlags::IN_USE))
+            .count();
+        (
+            live,
+            self.nodes.len(),
+            self.nodes.capacity(),
+            self.free_dense.len() - self.free_head.min(self.free_dense.len()),
+            self.slot_map.len(),
+        )
     }
 
     pub fn iter_nodes(&self) -> impl Iterator<Item = (usize, &Node)> {
