@@ -266,41 +266,16 @@ fn join_display_path(display: &str, relative: &str) -> String {
 /// cheaper than the default SipHash for small integer keys. Directory
 /// memo caches key by slot index and probe once per hit, so hash cost is
 /// on the hot path of large enumerations.
-struct FxHasher {
-    hash: u64,
-}
-
-impl std::hash::Hasher for FxHasher {
-    fn finish(&self) -> u64 {
-        self.hash
-    }
-    fn write(&mut self, bytes: &[u8]) {
-        const SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
-        for &b in bytes {
-            self.hash = (self.hash.rotate_left(5) ^ b as u64).wrapping_mul(SEED);
-        }
-    }
-    fn write_usize(&mut self, n: usize) {
-        const SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
-        self.hash = (self.hash.rotate_left(5) ^ n as u64).wrapping_mul(SEED);
-    }
-    fn write_u32(&mut self, n: u32) {
-        const SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
-        self.hash = (self.hash.rotate_left(5) ^ n as u64).wrapping_mul(SEED);
-    }
-}
-
-type FxBuildHasher = std::hash::BuildHasherDefault<FxHasher>;
+use crate::index::FxBuildHasher;
 type FxDirCache = std::collections::HashMap<usize, Option<std::rc::Rc<str>>, FxBuildHasher>;
+type FxDirArenaCache = std::collections::HashMap<usize, Option<(u32, u32)>, FxBuildHasher>;
 
 fn new_dir_cache() -> FxDirCache {
     std::collections::HashMap::with_hasher(FxBuildHasher::default())
 }
 
-impl Default for FxHasher {
-    fn default() -> Self {
-        FxHasher { hash: 0 }
-    }
+fn new_dir_arena_cache() -> FxDirArenaCache {
+    std::collections::HashMap::with_hasher(FxBuildHasher::default())
 }
 
 pub fn match_search_root(path: &str, root: &SearchRoot) -> Option<RootMatch> {
@@ -547,11 +522,11 @@ fn rg_dir_visible_slot(
     visible
 }
 
-fn chain_reaches_root(
+fn chain_reaches_root<S: std::hash::BuildHasher>(
     nodes: &[Node],
     start: usize,
     root_slot: usize,
-    cache: &mut std::collections::HashMap<(u32, u32), bool>,
+    cache: &mut std::collections::HashMap<(u32, u32), bool, S>,
 ) -> bool {
     let mut visited: Vec<u32> = Vec::new();
     let mut current = start;
@@ -793,8 +768,13 @@ impl Index {
             for &root in roots {
                 out.extend(self.subtree_slots(root));
             }
-            out.sort_unstable();
-            out.dedup();
+            if roots.len() > 1 {
+                // A single subtree_slots output is ascending and duplicate-free
+                // by construction (bitset-ordered); only the multi-root union
+                // needs normalization.
+                out.sort_unstable();
+                out.dedup();
+            }
             // Bitset-vs-direct decision by exact arithmetic, no measured
             // constants. Both strategies run the same per-item kernel:
             // an allocation-free ASCII scan when possible, the allocating
@@ -925,8 +905,8 @@ impl Index {
         let scan_slots = |slots: &[usize]| -> (usize, Vec<(usize, usize)>) {
             let mut total = 0usize;
             let mut matched: Vec<(usize, usize)> = Vec::new();
-            let mut root_cache: std::collections::HashMap<(u32, u32), bool> =
-                std::collections::HashMap::new();
+            let mut root_cache: std::collections::HashMap<(u32, u32), bool, FxBuildHasher> =
+                std::collections::HashMap::with_hasher(FxBuildHasher::default());
             let mut name_scratch: Vec<u16> = Vec::new();
             for &slot in slots {
                 let node = &nodes[slot];
@@ -1221,14 +1201,23 @@ impl Index {
         &self,
         slot: usize,
         link_idx: usize,
-        cache: &mut std::collections::HashMap<usize, Option<std::rc::Rc<str>>, S>,
+        arena: &mut Vec<u8>,
+        cache: &mut std::collections::HashMap<usize, Option<(u32, u32)>, S>,
+        chain: &mut Vec<usize>,
         scratch: &mut Vec<u16>,
         out: &mut Vec<u8>,
     ) -> Option<()> {
-        let links = self.links_of(slot);
-        let link = *links.get(link_idx).or(links.first())?;
-        let prefix = self.dir_path_memo(link.parent as usize, cache)?;
-        out.extend_from_slice(prefix.as_bytes());
+        let link = if link_idx == 0 {
+            self.first_link(slot)?
+        } else {
+            let links = self.links_of(slot);
+            *links.get(link_idx).or(links.first())?
+        };
+        let (po, pl) = self.dir_path_arena(link.parent as usize, arena, cache, chain)?;
+        if po != u32::MAX {
+            let start = po as usize;
+            out.extend_from_slice(&arena[start..start + pl as usize]);
+        }
         out.push(b'\\');
         let _ = &scratch;
         self.names.write_utf8_lossy(link.name, out);
@@ -1252,7 +1241,9 @@ impl Index {
             .map(|n| n.get())
             .unwrap_or(1);
         let work = |chunk: &[(usize, usize)]| -> (Vec<u8>, usize) {
-            let mut dir_cache = new_dir_cache();
+            let mut arena: Vec<u8> = Vec::with_capacity(1 << 20);
+            let mut dir_cache = new_dir_arena_cache();
+            let mut chain_scratch: Vec<usize> = Vec::with_capacity(32);
             let mut scratch: Vec<u16> = Vec::with_capacity(64);
             let mut buf: Vec<u8> = Vec::with_capacity(chunk.len() * 48);
             let mut dropped = 0usize;
@@ -1269,7 +1260,7 @@ impl Index {
                 } else {
                     &mut buf
                 };
-                if self.path_into_buf(slot, link_idx, &mut dir_cache, &mut scratch, target).is_some() {
+                if self.path_into_buf(slot, link_idx, &mut arena, &mut dir_cache, &mut chain_scratch, &mut scratch, target).is_some() {
                     if let Some(prefix) = &q.path_prefix {
                         let tstart = if q.present_mode.is_some() { 0 } else { start };
                         let path_units: Vec<u16> = target[tstart..]
@@ -1346,7 +1337,9 @@ impl Index {
             .map(|n| n.get())
             .unwrap_or(1);
         let work = |chunk: &[(usize, usize)]| -> (Vec<u8>, usize) {
-            let mut dir_cache = new_dir_cache();
+            let mut arena: Vec<u8> = Vec::with_capacity(1 << 20);
+            let mut dir_cache = new_dir_arena_cache();
+            let mut chain_scratch: Vec<usize> = Vec::with_capacity(32);
             let mut scratch: Vec<u16> = Vec::with_capacity(64);
             let mut buf: Vec<u8> = Vec::with_capacity(chunk.len() * 48);
             let mut canon: Vec<u8> = Vec::with_capacity(256);
@@ -1358,7 +1351,7 @@ impl Index {
                 } else {
                     &mut buf
                 };
-                if self.path_into_buf(slot, link_idx, &mut dir_cache, &mut scratch, target).is_some() {
+                if self.path_into_buf(slot, link_idx, &mut arena, &mut dir_cache, &mut chain_scratch, &mut scratch, target).is_some() {
                     if let Some(mode) = q.present_mode {
                         let canon_str = String::from_utf8_lossy(&canon);
                         present_hit_into(

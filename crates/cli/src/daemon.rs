@@ -544,6 +544,8 @@ fn handle_request(
                 }
                 let mut write_failed = false;
                 let mut hits_bytes = 0usize;
+                let mut write_ns = 0u128;
+                let phase = std::env::var_os("ANYTHING_PHASE_TIMING").is_some();
                 let result = {
                     let mut sink = |chunk: &[u8]| {
                         if write_failed {
@@ -553,9 +555,17 @@ fn handle_request(
                             return;
                         }
                         let len = (chunk.len() as u32).to_le_bytes();
-                        if writer.write_all(&len).is_err()
-                            || writer.write_all(chunk).is_err()
-                        {
+                        let tw = if phase {
+                            Some(std::time::Instant::now())
+                        } else {
+                            None
+                        };
+                        let failed = writer.write_all(&len).is_err()
+                            || writer.write_all(chunk).is_err();
+                        if let Some(tw) = tw {
+                            write_ns += tw.elapsed().as_nanos();
+                        }
+                        if failed {
                             write_failed = true;
                             return;
                         }
@@ -584,6 +594,7 @@ fn handle_request(
                     "total_matches": total,
                     "hits_bytes": hits_bytes,
                     "query_ms": elapsed_ms,
+                    "write_block_ms": write_ns as f64 / 1e6,
                 })
                 .to_string();
                 let mut tail = Vec::with_capacity(4 + trailer.len() + 1);
@@ -593,7 +604,10 @@ fn handle_request(
                 if std::env::var_os("ANYTHING_PHASE_TIMING").is_some()
                     && hits_bytes > 1_000_000
                 {
-                    eprintln!("daemon: stream engine+write={elapsed_ms:.1}ms bytes={hits_bytes}");
+                    eprintln!(
+                        "daemon: stream engine+write={elapsed_ms:.1}ms write_block={:.1}ms bytes={hits_bytes}",
+                        write_ns as f64 / 1e6
+                    );
                 }
                 return tail;
             }

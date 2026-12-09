@@ -39,6 +39,41 @@ macro_rules! bitflags_like {
     () => {};
 }
 
+///FxHash-style hasher: trivial multiplicative mixing for small integer keys,
+/// where SipHash's cost is pure overhead. Shared by the directory caches in
+/// query and the children adjacency here.
+pub struct FxHasher {
+    hash: u64,
+}
+
+impl std::hash::Hasher for FxHasher {
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        const SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+        for &b in bytes {
+            self.hash = (self.hash.rotate_left(5) ^ b as u64).wrapping_mul(SEED);
+        }
+    }
+    fn write_usize(&mut self, n: usize) {
+        const SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+        self.hash = (self.hash.rotate_left(5) ^ n as u64).wrapping_mul(SEED);
+    }
+    fn write_u32(&mut self, n: u32) {
+        const SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+        self.hash = (self.hash.rotate_left(5) ^ n as u64).wrapping_mul(SEED);
+    }
+}
+
+impl Default for FxHasher {
+    fn default() -> Self {
+        FxHasher { hash: 0 }
+    }
+}
+
+pub type FxBuildHasher = std::hash::BuildHasherDefault<FxHasher>;
+
 bitflags_like! {
     pub struct NodeFlags: u8 {
         const IN_USE = 1;
@@ -113,12 +148,12 @@ pub struct Index {
     nodes: Vec<Node>,
     pub names: Interner,
     pub scan_start_usn: i64,
-    extra_links: std::collections::HashMap<u32, Box<[Link]>>,
+    extra_links: std::collections::HashMap<u32, Box<[Link]>, FxBuildHasher>,
     reparse_tags: std::collections::HashMap<u32, u32>,
     usn_overrides: std::collections::HashMap<u32, i64>,
     name_first_slot: Vec<u32>,
     name_extra_slots: std::collections::HashMap<u32, Vec<u32>>,
-    children: std::collections::HashMap<u32, Vec<u32>>,
+    children: std::collections::HashMap<u32, Vec<u32>, FxBuildHasher>,
     /// Dense-slot indirection. `slot_map` is indexed by MFT record number
     /// and holds the dense node index or NONE; `nodes` only ever holds
     /// records that exist, so free MFT records cost 4 bytes here instead
@@ -148,12 +183,12 @@ impl Index {
             nodes: Vec::new(),
             names: Interner::default(),
             scan_start_usn,
-            extra_links: std::collections::HashMap::new(),
+            extra_links: std::collections::HashMap::with_hasher(FxBuildHasher::default()),
             reparse_tags: std::collections::HashMap::new(),
             usn_overrides: std::collections::HashMap::new(),
             name_first_slot: Vec::new(),
             name_extra_slots: std::collections::HashMap::new(),
-            children: std::collections::HashMap::new(),
+            children: std::collections::HashMap::with_hasher(FxBuildHasher::default()),
             slot_map: Vec::new(),
             dense_recno: Vec::new(),
             free_dense: Vec::new(),
@@ -241,10 +276,12 @@ impl Index {
     /// NTFS does not allow directory hard links, so the only possible cycle
     /// is the volume root self-link; the visited bitset guards regardless.
     pub fn subtree_slots(&self, root: usize) -> Vec<usize> {
-        let mut out = Vec::new();
         if root >= self.nodes.len() {
-            return out;
+            return Vec::new();
         }
+        // Exact capacity from the descendant counter: the DFS visits the
+        // root plus everything beneath it, no heuristic involved.
+        let cap = self.desc_count.get(root).copied().unwrap_or(0) as usize + 1;
         let mut seen = vec![0u64; self.nodes.len() / 64 + 1];
         let mut stack = vec![root];
         while let Some(slot) = stack.pop() {
@@ -254,11 +291,22 @@ impl Index {
                 continue;
             }
             *word |= bit;
-            out.push(slot);
             if let Some(list) = self.children.get(&(slot as u32)) {
                 for &child in list {
                     stack.push(child as usize);
                 }
+            }
+        }
+        // Emit in ascending slot order directly from the bitset: callers
+        // previously paid a full sort of the DFS-order output, which at
+        // million-node scale cost as much as the enumeration itself.
+        let mut out = Vec::with_capacity(cap);
+        for (word_index, &word) in seen.iter().enumerate() {
+            let mut remaining = word;
+            while remaining != 0 {
+                let bit = remaining.trailing_zeros() as usize;
+                out.push(word_index * 64 + bit);
+                remaining &= remaining - 1;
             }
         }
         out
@@ -572,6 +620,20 @@ impl Index {
             self.index_link_name(slot, link.name);
             self.children_add(link.parent, slot as u32);
         }
+    }
+
+    /// Zero-allocation first-link accessor: the hot paths almost always
+    /// need only the primary parent link, and `links_of` heap-allocates a
+    /// Vec even for single-link nodes.
+    pub fn first_link(&self, slot: usize) -> Option<Link> {
+        let node = self.nodes.get(slot)?;
+        if node.parent == NO_LINK {
+            return None;
+        }
+        Some(Link {
+            parent: node.parent,
+            name: node.name,
+        })
     }
 
     pub fn links_of(&self, slot: usize) -> Vec<Link> {
@@ -943,6 +1005,72 @@ impl Index {
     /// Memoized variant of `path_of`: identical output, but shared directory
     /// prefixes are built once per query instead of once per hit. Hits in the
     /// same directory cost one string join each rather than a full chain walk.
+    /// Directory path cache backed by one append-only arena: memo hits are
+    /// a slice copy, misses pay memcpy but no per-level allocation. Entries
+    /// are contiguous full prefixes so consumers copy exactly one slice.
+    pub fn dir_path_arena<S: std::hash::BuildHasher>(
+        &self,
+        dir: usize,
+        buf: &mut Vec<u8>,
+        cache: &mut std::collections::HashMap<usize, Option<(u32, u32)>, S>,
+        chain: &mut Vec<usize>,
+    ) -> Option<(u32, u32)> {
+        if let Some(hit) = cache.get(&dir) {
+            return *hit;
+        }
+        chain.clear();
+        let mut cur = dir;
+        let mut depth = 0usize;
+        let base: Option<(u32, u32)> = loop {
+            if let Some(hit) = cache.get(&cur) {
+                break *hit;
+            }
+            depth += 1;
+            if depth > 1024 || cur >= self.nodes.len() {
+                break None;
+            }
+            let node = &self.nodes[cur];
+            if !node.flags.contains(NodeFlags::IN_USE) {
+                break None;
+            }
+            match self.first_link(cur) {
+                None => break Some((u32::MAX, 0)),
+                Some(parent_link) if parent_link.parent as usize == cur => {
+                    break Some((u32::MAX, 0))
+                }
+                Some(parent_link) => {
+                    chain.push(cur);
+                    cur = parent_link.parent as usize;
+                }
+            }
+        };
+        let mut acc = base;
+        for &d in chain.iter().rev() {
+            acc = acc.and_then(|prefix| {
+                let name = self.first_link(d)?.name;
+                let start = buf.len() as u32;
+                if prefix.0 != u32::MAX {
+                    let (po, pl) = prefix;
+                    let end = po as usize + pl as usize;
+                    buf.extend_from_within(po as usize..end);
+                }
+                // The separator is unconditional, matching the Rc-based
+                // memo: a direct child of the volume root is `\name`.
+                buf.push(b'\\');
+                self.names.write_utf8_lossy(name, buf);
+                let len = buf.len() as u32 - start;
+                let entry = (start, len);
+                cache.insert(d, Some(entry));
+                Some(entry)
+            });
+            if acc.is_none() {
+                break;
+            }
+        }
+        cache.insert(dir, acc);
+        acc
+    }
+
     pub fn path_of_memo<S: std::hash::BuildHasher>(
         &self,
         slot: usize,
