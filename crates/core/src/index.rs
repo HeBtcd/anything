@@ -282,7 +282,126 @@ impl Index {
         // Exact capacity from the descendant counter: the DFS visits the
         // root plus everything beneath it, no heuristic involved.
         let cap = self.desc_count.get(root).copied().unwrap_or(0) as usize + 1;
-        let mut seen = vec![0u64; self.nodes.len() / 64 + 1];
+        let words = self.nodes.len() / 64 + 1;
+        // Large subtrees are latency-bound serial walks: every children
+        // probe is a random access into a volume-scale map. Beyond a
+        // clearly worthwhile size, independent first-level branches walk in
+        // parallel — the probes overlap and memory latency hides. Bitset
+        // merge is idempotent, so hardlink-shared descendants need no
+        // coordination. The exact descendant count decides, no tuned
+        // constant beyond the spawn-overhead floor.
+        let nthreads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        if nthreads > 1 && cap >= 32_768 {
+            if let Some(first_level) = self.children.get(&(root as u32)) {
+                // Seed two levels deep when the first is shallow: one giant
+                // branch (WinSxS) would otherwise floor the balance no
+                // matter how well the seeds are packed.
+                let mut seeds: Vec<u32> = Vec::new();
+                let mut expanded: Vec<u32> = Vec::new();
+                for &c in first_level.iter() {
+                    if let Some(grand) = self.children.get(&c) {
+                        if grand.len() >= 2 {
+                            // The child itself is nobody's seed once its
+                            // subtree is enumerated through the grandchildren
+                            // — mark it directly or it would vanish from the
+                            // output.
+                            expanded.push(c);
+                            seeds.extend_from_slice(grand);
+                            continue;
+                        }
+                    }
+                    seeds.push(c);
+                }
+                if seeds.len() < 2 {
+                    seeds = first_level.clone();
+                    expanded.clear();
+                }
+                if seeds.len() >= 2 {
+                    let mut seen = vec![0u64; words];
+                    let root_bit = 1u64 << (root % 64);
+                    seen[root / 64] |= root_bit;
+                    for &c in &expanded {
+                        seen[c as usize / 64] |= 1u64 << (c as usize % 64);
+                    }
+                    // Balance by exact information: the descendant counter
+                    // knows each branch's size, so longest-processing-time
+                    // greedy assignment beats positional round-robin — one
+                    // giant branch (WinSxS) no longer strands its thread
+                    // while the others idle.
+                    let mut sized: Vec<(u32, u32)> = seeds
+                        .iter()
+                        .map(|&c| {
+                            (
+                                self.desc_count
+                                    .get(c as usize)
+                                    .copied()
+                                    .unwrap_or(0),
+                                c,
+                            )
+                        })
+                        .collect();
+                    sized.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                    let mut bins: Vec<(u64, Vec<u32>)> =
+                        (0..nthreads).map(|_| (0u64, Vec::new())).collect();
+                    for &(size, seed) in &sized {
+                        let (load, list) = bins
+                            .iter_mut()
+                            .min_by_key(|(load, _)| *load)
+                            .unwrap();
+                        *load += size as u64;
+                        list.push(seed);
+                    }
+                    let per_thread: Vec<Vec<u64>> = std::thread::scope(|s| {
+                        let mut handles = Vec::new();
+                        for (_, seed_list) in bins {
+                            let my_seeds = seed_list;
+                            if my_seeds.is_empty() {
+                                continue;
+                            }
+                            let children = &self.children;
+                            handles.push(s.spawn(move || {
+                                let mut seen = vec![0u64; words];
+                                let mut stack: Vec<usize> =
+                                    my_seeds.iter().map(|&c| c as usize).collect();
+                                while let Some(slot) = stack.pop() {
+                                    let bit = 1u64 << (slot % 64);
+                                    let word = &mut seen[slot / 64];
+                                    if *word & bit != 0 {
+                                        continue;
+                                    }
+                                    *word |= bit;
+                                    if let Some(list) = children.get(&(slot as u32)) {
+                                        for &child in list {
+                                            stack.push(child as usize);
+                                        }
+                                    }
+                                }
+                                seen
+                            }));
+                        }
+                        handles.into_iter().map(|h| h.join().unwrap()).collect()
+                    });
+                    for bits in per_thread {
+                        for (w, chunk) in seen.iter_mut().zip(bits.iter()) {
+                            *w |= chunk;
+                        }
+                    }
+                    let mut out = Vec::with_capacity(cap);
+                    for (word_index, &word) in seen.iter().enumerate() {
+                        let mut remaining = word;
+                        while remaining != 0 {
+                            let bit = remaining.trailing_zeros() as usize;
+                            out.push(word_index * 64 + bit);
+                            remaining &= remaining - 1;
+                        }
+                    }
+                    return out;
+                }
+            }
+        }
+        let mut seen = vec![0u64; words];
         let mut stack = vec![root];
         while let Some(slot) = stack.pop() {
             let bit = 1u64 << (slot % 64);

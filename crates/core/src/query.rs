@@ -929,7 +929,24 @@ impl Index {
             let mut root_cache: std::collections::HashMap<(u32, u32), bool, FxBuildHasher> =
                 std::collections::HashMap::with_hasher(FxBuildHasher::default());
             let mut name_scratch: Vec<u16> = Vec::new();
-            for &slot in slots {
+            for (i, &slot) in slots.iter().enumerate() {
+                // Scan input is ascending but sparse over the nodes array:
+                // each candidate is a potential cache miss at memory
+                // latency, and a latency-bound single thread wastes the
+                // machine. Prefetching a few iterations ahead overlaps the
+                // misses with the kernel's own work.
+                #[cfg(target_arch = "x86_64")]
+                if i + 8 < slots.len() {
+                    let ahead = slots[i + 8];
+                    if ahead < nodes.len() {
+                        unsafe {
+                            core::arch::x86_64::_mm_prefetch(
+                                nodes.as_ptr().add(ahead) as *const i8,
+                                core::arch::x86_64::_MM_HINT_T0,
+                            );
+                        }
+                    }
+                }
                 let node = &nodes[slot];
                 if !node.flags.contains(NodeFlags::IN_USE) {
                     continue;
@@ -1013,7 +1030,7 @@ impl Index {
 
         let t1 = std::time::Instant::now();
         let scan_input_len = scan_input.len();
-        let (mut total, matched) = if nthreads <= 1 || scan_input.len() < 200_000 {
+        let (mut total, matched) = if nthreads <= 1 || scan_input.len() < 16_000 {
             scan_slots(&scan_input)
         } else {
             let mut results: Vec<(usize, Vec<(usize, usize)>)> = Vec::with_capacity(nthreads);
@@ -1405,7 +1422,7 @@ impl Index {
             }
             (buf, dropped)
         };
-        if nthreads <= 1 || matched.len() < 200_000 {
+        if nthreads <= 1 || matched.len() < 4_000 {
             let (buf, drops) = work(matched);
             write_chunk(&buf);
             return (drops, buf.len());
