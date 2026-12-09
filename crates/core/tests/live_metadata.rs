@@ -40,16 +40,30 @@ fn hydrate_metadata_fills_size_times_clears_stale_and_verifies_sequence() {
     let mut ix = Index::new(0);
     ix.apply_event(&event(1, 5, 5, ".", EventKind::Create, FILE_ATTRIBUTE_DIRECTORY));
     ix.apply_event(&event(2, 7, 5, "f.txt", EventKind::Create, 0x20));
-    assert!(ix.hydrate_metadata(mkfrn(7, 1), 2048, 100, 200, 0x20));
+    let ft = (1704067200i64 + 11_644_473_600) * 10_000_000;
+    assert!(ix.hydrate_metadata(mkfrn(7, 1), 2048, ft, ft, 0x20));
+    let dense = ix.lookup_frn(mkfrn(7, 1)).expect("slot indexed");
+    assert_eq!(ix.node_size(dense), 2048);
+    assert_eq!(ix.node_modified_filetime(dense), ft);
     let node = node_of(&ix, 7);
-    assert_eq!(node.size, 2048);
-    assert_eq!(node.created, 100);
-    assert_eq!(node.modified, 200);
     assert!(!node.flags.contains(NodeFlags::META_STALE));
     assert!(!node.flags.contains(NodeFlags::IS_DIR));
     // wrong sequence must not clobber a reused slot
     assert!(!ix.hydrate_metadata(mkfrn(7, 2), 1, 1, 1, 0));
-    assert_eq!(node_of(&ix, 7).size, 2048);
+    assert_eq!(ix.node_size(dense), 2048);
+}
+
+#[test]
+fn hydrate_oversize_file_roundtrips_exactly_and_clears() {
+    let mut ix = Index::new(0);
+    ix.apply_event(&event(1, 5, 5, ".", EventKind::Create, FILE_ATTRIBUTE_DIRECTORY));
+    ix.apply_event(&event(2, 9, 5, "big.bin", EventKind::Create, 0x20));
+    let big = 5_000_000_000u64;
+    assert!(ix.hydrate_metadata(mkfrn(9, 1), big, 0, 0, 0x20));
+    let dense = ix.lookup_frn(mkfrn(9, 1)).expect("slot indexed");
+    assert_eq!(ix.node_size(dense), big);
+    assert!(ix.hydrate_metadata(mkfrn(9, 1), 100, 0, 0, 0x20));
+    assert_eq!(ix.node_size(dense), 100);
 }
 
 #[test]

@@ -55,12 +55,12 @@ pub fn export_snapshot(index: &Index, out: &mut dyn Write) -> ExportStats {
                 json_escape(&path),
                 frn,
                 parent_frn,
-                node.size,
+                index.node_size(slot),
                 is_dir,
                 reparse,
                 nlinks,
-                node.created,
-                node.modified,
+                0,
+                index.node_modified_filetime(slot),
                 attrs,
             ));
             stats.records += 1;

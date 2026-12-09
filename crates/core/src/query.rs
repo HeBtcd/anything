@@ -589,29 +589,32 @@ fn chain_reaches_root<S: std::hash::BuildHasher>(
     result
 }
 
-fn metadata_matches(q: &Query, node: &Node) -> bool {
-    if let Some(min) = q.size_min {
-        if node.size < min {
-            return false;
+fn metadata_matches(index: &Index, q: &Query, slot: usize) -> bool {
+    if q.size_min.is_some() || q.size_max.is_some() || q.size_match.is_some() {
+        let size = index.node_size(slot);
+        if let Some(min) = q.size_min {
+            if size < min {
+                return false;
+            }
         }
-    }
-    if let Some(max) = q.size_max {
-        if node.size > max {
-            return false;
+        if let Some(max) = q.size_max {
+            if size > max {
+                return false;
+            }
         }
-    }
-    if let Some(size) = q.size_match {
-        if !size.matches(node.size) {
-            return false;
+        if let Some(spec) = q.size_match {
+            if !spec.matches(size) {
+                return false;
+            }
         }
     }
     if let Some(since) = q.modified_since {
-        if node.modified < since {
+        if index.node_modified_filetime(slot) < since {
             return false;
         }
     }
     if let Some(mtime) = q.mtime_match {
-        if !mtime.matches(node.modified) {
+        if !mtime.matches(index.node_modified_filetime(slot)) {
             return false;
         }
     }
@@ -641,7 +644,7 @@ impl Index {
             if !is_dir && !q.files {
                 continue;
             }
-            if !metadata_matches(q, node) {
+            if !metadata_matches(self, q, slot) {
                 continue;
             }
             let links = self.links_of(slot);
@@ -684,8 +687,8 @@ impl Index {
                                 frn: (slot as u64) | ((node.sequence as u64) << 48),
                                 slot,
                                 path,
-                                size: node.size,
-                                modified: node.modified,
+                                size: self.node_size(slot),
+                                modified: self.node_modified_filetime(slot),
                                 is_dir,
                                 meta_stale: node.flags.contains(NodeFlags::META_STALE),
                             },
@@ -981,7 +984,7 @@ impl Index {
                 if !is_dir && !q.files {
                     continue;
                 }
-                if !metadata_matches(q, node) {
+                if !metadata_matches(self, q, slot) {
                     continue;
                 }
                 if node.parent == crate::index::NO_LINK {
@@ -1354,8 +1357,8 @@ impl Index {
                         frn: (slot as u64) | ((node.sequence as u64) << 48),
                         slot,
                         path,
-                        size: node.size,
-                        modified: node.modified,
+                        size: self.node_size(slot),
+                        modified: self.node_modified_filetime(slot),
                         is_dir: node.flags.contains(NodeFlags::IS_DIR),
                         meta_stale: node.flags.contains(NodeFlags::META_STALE),
                     });

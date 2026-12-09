@@ -27,7 +27,7 @@ fn main() {
         let mut acc = 0u64;
         for &slot in &input {
             let node = &nodes[slot];
-            acc = acc.wrapping_add(node.size + node.parent as u64);
+            acc = acc.wrapping_add(node.size32 as u64 + node.parent as u64);
         }
         let el = t.elapsed().as_secs_f64() * 1000.0;
         if el < best_bare { best_bare = el; }

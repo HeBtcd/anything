@@ -86,11 +86,26 @@ bitflags_like! {
 
 pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 
+pub const SIZE_SATURATED: u32 = u32::MAX;
+const UNIX_EPOCH_FILETIME_SECS: i64 = 11_644_473_600;
+
+pub fn filetime_to_unix_secs(ft: i64) -> u32 {
+    let secs = ft.div_euclid(10_000_000) - UNIX_EPOCH_FILETIME_SECS;
+    if secs <= 0 {
+        0
+    } else {
+        secs.min((u32::MAX - 1) as i64) as u32
+    }
+}
+
+pub fn unix_secs_to_filetime(secs: u32) -> i64 {
+    ((secs as i64) + UNIX_EPOCH_FILETIME_SECS) * 10_000_000
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Node {
-    pub size: u64,
-    pub created: i64,
-    pub modified: i64,
+    pub size32: u32,
+    pub modified_secs: u32,
     pub parent: u32,
     pub name: u32,
     pub attrs: u32,
@@ -101,9 +116,8 @@ pub struct Node {
 impl Default for Node {
     fn default() -> Self {
         Node {
-            size: 0,
-            created: 0,
-            modified: 0,
+            size32: 0,
+            modified_secs: 0,
             parent: NO_LINK,
             name: 0,
             attrs: 0,
@@ -150,6 +164,7 @@ pub struct Index {
     pub scan_start_usn: i64,
     extra_links: std::collections::HashMap<u32, Box<[Link]>, FxBuildHasher>,
     reparse_tags: std::collections::HashMap<u32, u32>,
+    size_overflow: std::collections::HashMap<u32, u64, FxBuildHasher>,
     usn_overrides: std::collections::HashMap<u32, i64>,
     name_first_slot: Vec<u32>,
     name_extra_slots: std::collections::HashMap<u32, Vec<u32>>,
@@ -185,6 +200,7 @@ impl Index {
             scan_start_usn,
             extra_links: std::collections::HashMap::with_hasher(FxBuildHasher::default()),
             reparse_tags: std::collections::HashMap::new(),
+            size_overflow: std::collections::HashMap::default(),
             usn_overrides: std::collections::HashMap::new(),
             name_first_slot: Vec::new(),
             name_extra_slots: std::collections::HashMap::new(),
@@ -660,6 +676,7 @@ impl Index {
             + self.extra_links.len()
                 * (std::mem::size_of::<u32>() + std::mem::size_of::<Box<[Link]>>())
             + self.reparse_tags.len() * (std::mem::size_of::<u32>() * 2)
+            + self.size_overflow.len() * (std::mem::size_of::<u32>() * 3)
             + self.usn_overrides.len() * (std::mem::size_of::<u32>() + std::mem::size_of::<i64>())
             + self.name_first_slot.capacity() * std::mem::size_of::<u32>()
             + self.name_extra_slots.len()
@@ -763,9 +780,25 @@ impl Index {
         node.flags.set(NodeFlags::IS_DIR, data.is_dir);
         node.flags.set(NodeFlags::REPARSE, data.reparse_tag != 0);
         node.attrs = data.attrs;
-        node.size = data.size;
-        node.created = data.created;
-        node.modified = data.modified;
+        node.size32 = if data.size >= SIZE_SATURATED as u64 {
+            SIZE_SATURATED
+        } else {
+            data.size as u32
+        };
+        node.modified_secs = filetime_to_unix_secs(data.modified);
+        let size_ov_key = if data.size >= SIZE_SATURATED as u64 {
+            Some(data.size)
+        } else {
+            None
+        };
+        match size_ov_key {
+            Some(full) => {
+                self.size_overflow.insert(slot as u32, full);
+            }
+            None => {
+                self.size_overflow.remove(&(slot as u32));
+            }
+        }
         match links.first() {
             None => {
                 node.parent = NO_LINK;
@@ -994,14 +1027,39 @@ impl Index {
         if !node.flags.contains(NodeFlags::IN_USE) || node.sequence != frn_seq(frn) {
             return false;
         }
-        node.size = size;
-        node.created = created;
-        node.modified = modified;
+        let ov = size >= SIZE_SATURATED as u64;
+        node.size32 = if ov { SIZE_SATURATED } else { size as u32 };
+        node.modified_secs = filetime_to_unix_secs(modified);
         node.attrs = attrs;
         node.flags
             .set(NodeFlags::IS_DIR, attrs & FILE_ATTRIBUTE_DIRECTORY != 0);
         node.flags.set(NodeFlags::META_STALE, false);
+        let _ = created;
+        let key = slot as u32;
+        if ov {
+            self.size_overflow.insert(key, size);
+        } else {
+            self.size_overflow.remove(&key);
+        }
         true
+    }
+
+    #[inline]
+    pub fn node_size(&self, slot: usize) -> u64 {
+        let raw = self.nodes[slot].size32;
+        if raw == SIZE_SATURATED {
+            self.size_overflow
+                .get(&(slot as u32))
+                .copied()
+                .unwrap_or(raw as u64)
+        } else {
+            raw as u64
+        }
+    }
+
+    #[inline]
+    pub fn node_modified_filetime(&self, slot: usize) -> i64 {
+        unix_secs_to_filetime(self.nodes[slot].modified_secs)
     }
 
     pub fn apply_event(&mut self, ev: &IndexEvent) -> bool {
