@@ -162,6 +162,17 @@ impl Index {
         }
     }
 
+    /// Pre-size the scan-time structures from the exact $Bitmap in-use
+    /// count: slot_map covers every MFT record number, while the dense
+    /// node arrays only ever hold in-use records. Exact reservation avoids
+    /// both doubling peaks and the over-allocation a heuristic would need.
+    pub fn reserve(&mut self, in_use: usize, total_records: usize) {
+        self.nodes.reserve_exact(in_use);
+        self.dense_recno.reserve_exact(in_use);
+        self.desc_count.reserve_exact(in_use);
+        self.slot_map.reserve_exact(total_records);
+    }
+
     fn children_add(&mut self, parent: u32, slot: u32) {
         if parent == slot {
             // The volume root's self-link is not a parent-child edge.

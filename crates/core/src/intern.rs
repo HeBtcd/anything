@@ -266,6 +266,32 @@ impl Interner {
             self.csr_built = true;
             return;
         }
+        // First finalize (scan ingestion): everything is in pending, CSR is
+        // empty. Sorting in place and extracting ids in one pass avoids the
+        // copy-merge path's triple allocation — measured peak cost of the
+        // general path at million-name scale is ~2x the postings data in
+        // simultaneous allocations.
+        if self.csr_data.is_empty() && self.overflow.is_empty() {
+            self.pending_trigrams.sort_unstable();
+            self.csr_data.reserve(self.pending_trigrams.len());
+            self.csr_offsets.push(0);
+            let mut last: Option<u32> = None;
+            for &(tri, id) in &self.pending_trigrams {
+                if last != Some(tri) {
+                    if last.is_some() {
+                        self.csr_offsets.push(self.csr_data.len() as u32);
+                    }
+                    self.csr_keys.push(tri);
+                    last = Some(tri);
+                }
+                self.csr_data.push(id);
+            }
+            self.csr_offsets.push(self.csr_data.len() as u32);
+            debug_assert_eq!(self.csr_offsets.len(), self.csr_keys.len() + 1);
+            self.pending_trigrams = Vec::new();
+            self.csr_built = true;
+            return;
+        }
         let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(
             self.csr_data.len()
                 + self.pending_trigrams.len()

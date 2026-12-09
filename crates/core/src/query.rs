@@ -1035,7 +1035,7 @@ impl Index {
 
         if phase_timing {
             eprintln!(
-                "phases: input={:?} scan={:?} scan_input_len={} use_postings={} subtree={} pcost={} bitspop={}",
+                "phases: input={:?} scan={:?} scan_input_len={} use_postings={} subtree={} pcost={} bitspop={} nthreads={nthreads}",
                 t1 - t0,
                 t0.elapsed() - (t1 - t0),
                 scan_input_len,

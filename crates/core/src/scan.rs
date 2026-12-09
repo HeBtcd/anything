@@ -135,6 +135,71 @@ pub fn scan_volume(vol: &Volume, volume_guid: [u8; 16]) -> ScanResult<ColdScan> 
     };
 
     let mut index = Index::new(scan_start_usn);
+    // Exact in-use count from the $MFT's own $BITMAP attribute (on record
+    // 0, not the volume cluster bitmap at record 6): every set bit is one
+    // in-use MFT record. Reserving to that count before the scan eliminates
+    // the doubling peaks that otherwise inflate private bytes well past the
+    // final structure size. Failure only loses the optimization.
+    if total_records > 0 {
+        let dbg = std::env::var_os("ANYTHING_SCAN_DEBUG").is_some();
+        let mut count_bits = |data: &[u8]| -> usize {
+            let mut n = 0usize;
+            for byte in data {
+                n += byte.count_ones() as usize;
+            }
+            n
+        };
+        let mut in_use_hint = 0usize;
+        if let Ok(attrs) = anything_ntfs_parse::attributes(&rec0) {
+            for attr in &attrs {
+                if attr.attribute_type != AttributeType::Bitmap {
+                    continue;
+                }
+                if let Some(resident) = attr.resident_value() {
+                    in_use_hint = count_bits(resident);
+                } else if attr.non_resident().is_some() {
+                    // Non-resident bitmap: walk its data runs, bounded by
+                    // real_size so trailing cluster garbage cannot inflate
+                    // the count.
+                    if let Some(nr) = attr.non_resident() {
+                        let real_size = nr.real_size;
+                        let mut buf = vec![0u8; cluster as usize];
+                        let mut consumed = 0u64;
+                        let mut ok = true;
+                        if let Ok(runs) = decode(nr.data_runs) {
+                            'runs: for r in runs {
+                                let Some(lcn) = r.lcn else { continue };
+                                for c in 0..r.length {
+                                    if consumed >= real_size {
+                                        break 'runs;
+                                    }
+                                    if vol.read_exact_at((lcn + c) * cluster, &mut buf).is_err() {
+                                        ok = false;
+                                        break 'runs;
+                                    }
+                                    let valid = (real_size - consumed).min(cluster) as usize;
+                                    in_use_hint += count_bits(&buf[..valid]);
+                                    consumed += valid as u64;
+                                }
+                            }
+                        } else {
+                            ok = false;
+                        }
+                        if !ok {
+                            in_use_hint = 0;
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        if dbg {
+            eprintln!("scan: mft-bitmap in_use_hint={in_use_hint} total={total_records}");
+        }
+        if in_use_hint > 0 && in_use_hint <= total_records {
+            index.reserve(in_use_hint, total_records);
+        }
+    }
     let mut upcase = identity_upcase;
     let mut outcome = ScanOutcome {
         watermark: Watermark {
@@ -190,8 +255,11 @@ pub fn scan_volume(vol: &Volume, volume_guid: [u8; 16]) -> ScanResult<ColdScan> 
     }
 
     outcome.records_scanned = recno;
+    phase_mem("after-records");
     index.names.finalize_trigrams();
+    phase_mem("after-finalize");
     index.shrink_to_fit();
+    phase_mem("after-shrink");
     Ok(ColdScan {
         index,
         upcase,
@@ -416,6 +484,44 @@ fn follow_attribute_list(
             if data.reparse_tag == 0 {
                 data.reparse_tag = ext.reparse_tag;
             }
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+fn phase_mem(_label: &str) {}
+
+#[cfg(not(debug_assertions))]
+fn phase_mem(label: &str) {
+    if std::env::var_os("ANYTHING_SCAN_DEBUG").is_none() {
+        return;
+    }
+    #[repr(C)]
+    struct Pmc {
+        cb: u32,
+        page_faults: u32,
+        peak_ws: usize,
+        ws: usize,
+        quota_peak_paged: usize,
+        quota_paged: usize,
+        quota_peak_nonpaged: usize,
+        quota_nonpaged: usize,
+        pagefile: usize,
+        peak_pagefile: usize,
+    }
+    #[link(name = "psapi")]
+    extern "system" {
+        fn GetProcessMemoryInfo(process: isize, counters: *mut Pmc, cb: u32) -> i32;
+    }
+    unsafe {
+        let mut pmc: Pmc = std::mem::zeroed();
+        pmc.cb = std::mem::size_of::<Pmc>() as u32;
+        if GetProcessMemoryInfo(-1, &mut pmc, pmc.cb) != 0 {
+            eprintln!(
+                "scan-mem {label}: private={}MB peak={}MB",
+                pmc.pagefile / 1048576,
+                pmc.peak_pagefile / 1048576
+            );
         }
     }
 }
