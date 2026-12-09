@@ -140,3 +140,50 @@ fn presented_path_matches_gnu_find_spelling() {
     assert_eq!(hit.depth, 0);
     assert_eq!(hit.presented, ".");
 }
+
+#[test]
+fn hardlink_straddling_scope_emits_only_in_scope_link() {
+    // A hardlinked file with one parent inside the query scope and one
+    // outside must yield exactly the in-scope path. The scan input
+    // enumeration reaches the node through either parent, so the per-link
+    // root check is the only thing keeping the out-of-scope link from
+    // being emitted — regression coverage for the single-link skip.
+    let mut ix = Index::new(0);
+    ix.upsert_record(mkfrn(5, 5), &record(true, 5, "."));
+    ix.upsert_record(mkfrn(6, 1), &record(true, 5, "inside"));
+    ix.upsert_record(mkfrn(7, 1), &record(true, 5, "outside"));
+    let rec = RecordData {
+        is_dir: false,
+        names: vec![
+            (mkfrn(6, 1), utf16("x.txt"), 1),
+            (mkfrn(7, 1), utf16("x.txt"), 1),
+        ],
+        ..Default::default()
+    };
+    ix.upsert_record(mkfrn(8, 1), &rec);
+
+    let (paths, total) = run(
+        &ix,
+        &query(vec![root(r"\inside", ".")]),
+        &FindPredicates::default(),
+    );
+    assert!(paths.iter().any(|p| p.ends_with("x.txt")), "{paths:?}");
+    assert!(
+        !paths.iter().any(|p| p.contains("outside")),
+        "out-of-scope link leaked: {paths:?}"
+    );
+    let in_scope_hits = paths.iter().filter(|p| p.ends_with("x.txt")).count();
+    assert_eq!(in_scope_hits, 1, "{paths:?} total={total}");
+
+    // mirror image: scoping to the other parent must yield its own link
+    let (paths, _) = run(
+        &ix,
+        &query(vec![root(r"\outside", ".")]),
+        &FindPredicates::default(),
+    );
+    assert!(paths.iter().any(|p| p.contains("outside")), "{paths:?}");
+    assert!(
+        !paths.iter().any(|p| p.contains("inside")),
+        "out-of-scope link leaked: {paths:?}"
+    );
+}

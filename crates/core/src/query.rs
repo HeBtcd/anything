@@ -267,6 +267,25 @@ fn join_display_path(display: &str, relative: &str) -> String {
 /// memo caches key by slot index and probe once per hit, so hash cost is
 /// on the hot path of large enumerations.
 use crate::index::FxBuildHasher;
+
+thread_local! {
+    /// Last query's (input_ns, scan_ns, materialize_ns, scan_input_len) on
+    /// this thread. Written unconditionally: a handful of stores per query
+    /// is noise. The daemon embeds them in the stream trailer because its
+    /// stderr is unreachable (windows subsystem).
+    pub static LAST_PHASES: std::cell::Cell<(u64, u64, u64, u64)> = const { std::cell::Cell::new((0, 0, 0, 0)) };
+}
+
+pub fn take_last_phases() -> (u64, u64, u64, u64) {
+    LAST_PHASES.with(|c| c.get())
+}
+
+pub fn set_last_materialize(ns: u64) {
+    LAST_PHASES.with(|c| {
+        let (i, s, _, l) = c.get();
+        c.set((i, s, ns, l));
+    });
+}
 type FxDirCache = std::collections::HashMap<usize, Option<std::rc::Rc<str>>, FxBuildHasher>;
 type FxDirArenaCache = std::collections::HashMap<usize, Option<(u32, u32)>, FxBuildHasher>;
 
@@ -763,7 +782,9 @@ impl Index {
         };
         let use_postings =
             need_names && enumerated_roots.is_some() && subtree_size > postings_cost;
+        let mut input_root_enumerated = false;
         let scan_input: Vec<usize> = if let Some(roots) = enumerated_roots.filter(|_| !use_postings) {
+            input_root_enumerated = true;
             let mut out = Vec::new();
             for &root in roots {
                 out.extend(self.subtree_slots(root));
@@ -943,7 +964,17 @@ impl Index {
                     if !name_ok {
                         continue;
                     }
-                    if let Some(slots) = root_slots {
+                    // When the scan input itself was enumerated from the
+                    // roots' subtrees, membership is guaranteed by
+                    // construction for single-link nodes: the enumeration
+                    // can only have reached them through their one parent
+                    // chain. Multi-link nodes (hardlinks) keep the
+                    // per-link check — enumeration may have entered through
+                    // a different parent than the link under test.
+                    let membership_guaranteed = input_root_enumerated
+                        && self.extra_links_of(slot).is_none();
+                    if !membership_guaranteed {
+                        if let Some(slots) = root_slots {
                         let under = slots.iter().any(|root| {
                             slot == *root
                                 || chain_reaches_root(
@@ -955,6 +986,7 @@ impl Index {
                         });
                         if !under {
                             continue;
+                        }
                         }
                     }
                     if let Some(pre) = pre_path_filter {
@@ -1013,6 +1045,9 @@ impl Index {
             (total, matched)
         };
 
+        let input_ns = (t1 - t0).as_nanos() as u64;
+        let scan_ns = (t1.elapsed()).as_nanos() as u64;
+        LAST_PHASES.with(|c| c.set((input_ns, scan_ns, 0, scan_input_len as u64)));
         if phase_timing {
             eprintln!(
                 "phases: input={:?} scan={:?} scan_input_len={} use_postings={} subtree={} pcost={} bitspop={} nthreads={nthreads}",
@@ -1126,6 +1161,7 @@ impl Index {
         } else {
             hits = materialize(&matched, &mut total);
         }
+        set_last_materialize(t2.elapsed().as_nanos() as u64);
         if phase_timing {
             eprintln!(
                 "phases: materialize={:?} matched={}",
@@ -1703,8 +1739,10 @@ impl Index {
                 pre_path_filter,
             );
             if let Some(sink) = stream_sink {
+                let tm = std::time::Instant::now();
                 let (drops, _bytes) =
                     self.materialize_blob_streaming(&matched, &effective_q, upcase, sink);
+                set_last_materialize(tm.elapsed().as_nanos() as u64);
                 total = total.saturating_sub(drops);
                 let _ = buf;
             } else {

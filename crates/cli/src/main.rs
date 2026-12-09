@@ -646,10 +646,14 @@ fn run_scoped_search(
                     eprintln!("cli: streamed_wall={:?}", tc0.elapsed());
                 }
                 eprintln!(
-                    "total_matches={} query_ms={} write_block_ms={} health={} (daemon)",
+                    "total_matches={} query_ms={} write_block_ms={} input_ms={} scan_ms={} mat_ms={} input_len={} health={} (daemon)",
                     meta.get("total_matches").and_then(|t| t.as_u64()).unwrap_or(0),
                     meta.get("query_ms").and_then(|t| t.as_f64()).unwrap_or(0.0),
                     meta.get("write_block_ms").and_then(|t| t.as_f64()).unwrap_or(0.0),
+                    meta.get("input_ms").and_then(|t| t.as_f64()).unwrap_or(0.0),
+                    meta.get("scan_ms").and_then(|t| t.as_f64()).unwrap_or(0.0),
+                    meta.get("mat_ms").and_then(|t| t.as_f64()).unwrap_or(0.0),
+                    meta.get("input_len").and_then(|t| t.as_u64()).unwrap_or(0),
                     meta.get("health").and_then(|t| t.as_str()).unwrap_or("?"),
                 );
                 return Ok(());

@@ -590,11 +590,17 @@ fn handle_request(
                     return Vec::new();
                 }
                 let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let (input_ns, scan_ns, mat_ns, input_len) =
+                    anything_core::query::take_last_phases();
                 let trailer = serde_json::json!({
                     "total_matches": total,
                     "hits_bytes": hits_bytes,
                     "query_ms": elapsed_ms,
                     "write_block_ms": write_ns as f64 / 1e6,
+                    "input_ms": input_ns as f64 / 1e6,
+                    "scan_ms": scan_ns as f64 / 1e6,
+                    "mat_ms": mat_ns as f64 / 1e6,
+                    "input_len": input_len,
                 })
                 .to_string();
                 let mut tail = Vec::with_capacity(4 + trailer.len() + 1);
