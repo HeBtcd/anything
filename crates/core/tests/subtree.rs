@@ -186,3 +186,68 @@ fn parallel_enumeration_matches_serial_for_large_subtrees() {
     deduped.dedup();
     assert_eq!(deduped.len(), got.len(), "output must be duplicate-free");
 }
+
+#[test]
+fn pruned_enumeration_skips_invisible_dirs_and_descendants() {
+    let ix = fixture();
+    // Pruning nothing yields exactly the unpruned enumeration.
+    let root = dense(&ix, 5);
+    let mut unpruned = ix.subtree_slots(root);
+    unpruned.sort_unstable();
+    let mut none_pruned = ix.subtree_slots_pruned(root, &|_| false);
+    none_pruned.sort_unstable();
+    assert_eq!(unpruned, none_pruned);
+
+    // Pruning directory `a` removes it and everything beneath — b and
+    // x.txt — while the sibling branch c survives.
+    let a = dense(&ix, 6);
+    let mut got = ix.subtree_slots_pruned(root, &move |slot| slot == a);
+    got.sort_unstable();
+    assert_eq!(got, dense_all(&ix, &[5, 9]));
+
+    // Files are never pruned even when the predicate fires on them: ignore
+    // rules distinguish files from directories, and pruning is a
+    // directory-descent decision only.
+    let x = dense(&ix, 8);
+    let mut got = ix.subtree_slots_pruned(root, &move |slot| slot == x);
+    got.sort_unstable();
+    assert_eq!(got, dense_all(&ix, &[5, 6, 7, 8, 9]));
+}
+
+#[test]
+fn parallel_pruned_enumeration_drops_invisible_branch() {
+    // Same large-fixture shape as the parallel path test: pruning must hold
+    // in the two-level seeded parallel walk exactly as in the serial walk.
+    let mut ix = Index::new(0);
+    ix.upsert_record(mkfrn(5, 5), &record(true, 5, "."));
+    ix.upsert_record(mkfrn(6, 1), &record(true, 5, "big"));
+    let branches = 8u64;
+    let per_branch = 5_000u64;
+    let mut recno = 100u64;
+    let mut branch_dirs = Vec::new();
+    for b in 0..branches {
+        let dir = recno;
+        recno += 1;
+        branch_dirs.push(dir);
+        ix.upsert_record(mkfrn(dir, 1), &record(true, 6, &format!("br{b}")));
+        for f in 0..per_branch {
+            let fr = recno;
+            recno += 1;
+            ix.upsert_record(mkfrn(fr, 1), &record(false, dir, &format!("f{f}")));
+        }
+    }
+    let root = dense(&ix, 6);
+    let victim = dense(&ix, branch_dirs[3]);
+    let got = ix.subtree_slots_pruned(root, &move |slot| slot == victim);
+    let expected = 1 + (branches - 1) * (1 + per_branch); // root big + each surviving branch dir with its files
+    assert_eq!(
+        got.len(),
+        expected as usize,
+        "pruned branch must vanish entirely: dir, files, everything"
+    );
+    // spot check: a file of the victim branch must be absent, a survivor present
+    let victim_file = dense(&ix, branch_dirs[3] + 1);
+    assert!(!got.contains(&victim_file));
+    let survivor_file = dense(&ix, branch_dirs[4] + 1);
+    assert!(got.contains(&survivor_file));
+}

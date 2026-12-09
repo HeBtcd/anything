@@ -731,6 +731,7 @@ impl Index {
         root_slots: Option<&[usize]>,
         pre_path_filter: Option<&(dyn Fn(usize, usize) -> bool + Sync)>,
         stream_sink: Option<&mut dyn FnMut(&[u8])>,
+        prune: Option<&(dyn Fn(usize) -> bool + Sync)>,
     ) -> (usize, Vec<(usize, usize)>, usize) {
         let phase_timing = std::env::var_os("ANYTHING_PHASE_TIMING").is_some();
         let t0 = std::time::Instant::now();
@@ -803,7 +804,10 @@ impl Index {
             input_root_enumerated = true;
             let mut out = Vec::new();
             for &root in roots {
-                out.extend(self.subtree_slots(root));
+                out.extend(match prune {
+                    Some(prune) => self.subtree_slots_pruned(root, prune),
+                    None => self.subtree_slots(root),
+                });
             }
             if roots.len() > 1 {
                 // A single subtree_slots output is ascending and duplicate-free
@@ -983,9 +987,27 @@ impl Index {
                 if node.parent == crate::index::NO_LINK {
                     continue;
                 }
-                for link_idx in 0..self.link_count(slot) {
-                    let Some(link) = self.link_of(slot, link_idx) else {
-                        continue;
+                // One hash lookup per candidate, not two or three: the
+                // extra-links probe answers link count, per-link access and
+                // the membership-guarantee test all at once. Single-link
+                // nodes — the overwhelming common case — never touch the map
+                // a second time.
+                let extra = self.extra_links_of(slot);
+                let link_total = if node.parent == crate::index::NO_LINK {
+                    0
+                } else {
+                    1 + extra.map(|links| links.len()).unwrap_or(0)
+                };
+                for link_idx in 0..link_total {
+                    let link = if link_idx == 0 {
+                        crate::index::Link {
+                            parent: node.parent,
+                            name: node.name,
+                        }
+                    } else {
+                        let Some(extra) = extra else { continue };
+                        let Some(l) = extra.get(link_idx - 1) else { continue };
+                        *l
                     };
                     let name_ok = if !need_names {
                         true
@@ -1004,8 +1026,8 @@ impl Index {
                     // chain. Multi-link nodes (hardlinks) keep the
                     // per-link check — enumeration may have entered through
                     // a different parent than the link under test.
-                    let membership_guaranteed = input_root_enumerated
-                        && self.extra_links_of(slot).is_none();
+                    let membership_guaranteed =
+                        input_root_enumerated && extra.is_none();
                     if !membership_guaranteed {
                         if let Some(slots) = root_slots {
                         let under = slots.iter().any(|root| {
@@ -1301,6 +1323,7 @@ impl Index {
             path_filter,
             root_slots,
             pre_path_filter,
+            None,
             None,
         );
         let t2 = std::time::Instant::now();
@@ -1965,6 +1988,27 @@ impl Index {
         } else {
             None
         };
+        // Directory pruning for the enumeration: exactly the chain-visibility
+        // predicate, so anything invisible never enters the scan input at all
+        // — mirroring rg's walker, which never descends into ignored
+        // directories. Where the scan input is not root-enumerated the
+        // predicate is simply unused; the per-candidate chain checks still
+        // run regardless, so semantics are unchanged either way.
+        let prune_filter = |dir_slot: usize| -> bool {
+            !rg_dir_visible_slot(
+                self,
+                dir_slot,
+                &root_slots_vec,
+                compiled.as_ref(),
+                rg_ignore_files.as_ref(),
+                0,
+            )
+        };
+        let prune: Option<&(dyn Fn(usize) -> bool + Sync)> = if rg_pre_active {
+            Some(&prune_filter)
+        } else {
+            None
+        };
         let root_slots = if root_slots_vec.is_empty() {
             None
         } else {
@@ -1985,6 +2029,7 @@ impl Index {
                     root_slots,
                     pre_path_filter,
                     Some(&mut *sink),
+                    prune,
                 );
                 set_last_materialize(tm.elapsed().as_nanos() as u64);
                 let _ = buf;
@@ -1999,6 +2044,7 @@ impl Index {
                 root_slots,
                 pre_path_filter,
                 None,
+                prune,
             );
             self.materialize_blob(&matched, &effective_q, upcase, &mut total, buf);
             return Ok((Vec::new(), total));

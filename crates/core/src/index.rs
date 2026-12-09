@@ -276,6 +276,30 @@ impl Index {
     /// NTFS does not allow directory hard links, so the only possible cycle
     /// is the volume root self-link; the visited bitset guards regardless.
     pub fn subtree_slots(&self, root: usize) -> Vec<usize> {
+        self.subtree_slots_impl(root, None)
+    }
+
+    /// Pruned enumeration: `prune` decides whether a directory is invisible
+    /// (rg ignore semantics). Invisible directories are neither emitted nor
+    /// descended — exactly mirroring how rg's walker never enters an ignored
+    /// directory, so a huge excluded subtree (target/, .git/) costs nothing
+    /// instead of being scanned candidate by candidate. Correct because
+    /// gitignore semantics cannot re-include anything below an excluded
+    /// directory, and NTFS directories cannot be hardlinked, so no visible
+    /// path into a pruned subtree can exist.
+    pub fn subtree_slots_pruned(
+        &self,
+        root: usize,
+        prune: &(dyn Fn(usize) -> bool + Sync),
+    ) -> Vec<usize> {
+        self.subtree_slots_impl(root, Some(prune))
+    }
+
+    fn subtree_slots_impl(
+        &self,
+        root: usize,
+        prune: Option<&(dyn Fn(usize) -> bool + Sync)>,
+    ) -> Vec<usize> {
         if root >= self.nodes.len() {
             return Vec::new();
         }
@@ -301,6 +325,13 @@ impl Index {
                 let mut seeds: Vec<u32> = Vec::new();
                 let mut expanded: Vec<u32> = Vec::new();
                 for &c in first_level.iter() {
+                    if let Some(prune) = prune {
+                        if self.nodes[c as usize].flags.contains(NodeFlags::IS_DIR)
+                            && prune(c as usize)
+                        {
+                            continue;
+                        }
+                    }
                     if let Some(grand) = self.children.get(&c) {
                         if grand.len() >= 2 {
                             // The child itself is nobody's seed once its
@@ -371,6 +402,15 @@ impl Index {
                                     if *word & bit != 0 {
                                         continue;
                                     }
+                                    if let Some(prune) = prune {
+                                        if self.nodes[slot]
+                                            .flags
+                                            .contains(NodeFlags::IS_DIR)
+                                            && prune(slot)
+                                        {
+                                            continue;
+                                        }
+                                    }
                                     *word |= bit;
                                     if let Some(list) = children.get(&(slot as u32)) {
                                         for &child in list {
@@ -408,6 +448,14 @@ impl Index {
             let word = &mut seen[slot / 64];
             if *word & bit != 0 {
                 continue;
+            }
+            if let Some(prune) = prune {
+                if slot != root
+                    && self.nodes[slot].flags.contains(NodeFlags::IS_DIR)
+                    && prune(slot)
+                {
+                    continue;
+                }
             }
             *word |= bit;
             if let Some(list) = self.children.get(&(slot as u32)) {
