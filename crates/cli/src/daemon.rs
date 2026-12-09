@@ -172,7 +172,9 @@ fn drain_journal(
     hydrate.sort_unstable();
     hydrate.dedup();
     for frn in hydrate {
-        let slot = anything_core::index::frn_slot(frn);
+        let Some(slot) = ix.lookup_frn(frn) else {
+            continue;
+        };
         let Some(path) = ix.path_of(slot, 0) else {
             continue;
         };
@@ -632,9 +634,9 @@ fn handle_since(req: &serde_json::Value, shared: &Arc<Shared>) -> String {
                 let frn = frn128.low_u64();
                 let parent_frn = parent128.low_u64();
                 let name = name.to_string();
-                let parent_slot = anything_core::index::frn_slot(parent_frn);
                 let parent_path = ix
-                    .path_of(parent_slot, 0)
+                    .lookup_frn(parent_frn)
+                    .and_then(|slot| ix.path_of(slot, 0))
                     .unwrap_or_else(|| "\\".to_string());
                 raw.push(anything_core::merge::RawEvent {
                     usn,

@@ -27,6 +27,20 @@ fn event(usn: i64, slot: u64, parent: u64, name: &str, kind: EventKind, attrs: u
     }
 }
 
+// Dense-slot translation: the index internally references dense ids, so
+// probes translate record numbers through the public frn lookup. The
+// fixture's root uses sequence 5, the rest sequence 1.
+fn dense(ix: &Index, recno: u64) -> usize {
+    let seq = if recno == 5 { 5 } else { 1 };
+    ix.lookup_frn(mkfrn(recno, seq)).expect("record indexed")
+}
+
+fn dense_all(ix: &Index, recnos: &[u64]) -> Vec<usize> {
+    let mut out: Vec<usize> = recnos.iter().map(|&r| dense(ix, r)).collect();
+    out.sort_unstable();
+    out
+}
+
 fn fixture() -> Index {
     let mut ix = Index::new(0);
     ix.upsert_record(mkfrn(5, 5), &record(true, 5, "."));
@@ -40,12 +54,12 @@ fn fixture() -> Index {
 #[test]
 fn subtree_enumerates_descendants_only() {
     let ix = fixture();
-    let mut got = ix.subtree_slots(6);
+    let mut got = ix.subtree_slots(dense(&ix, 6));
     got.sort_unstable();
-    assert_eq!(got, vec![6, 7, 8]);
-    let whole = ix.subtree_slots(5);
+    assert_eq!(got, dense_all(&ix, &[6, 7, 8]));
+    let whole = ix.subtree_slots(dense(&ix, 5));
     assert_eq!(whole.len(), 5);
-    assert_eq!(ix.subtree_slots(9), vec![9]);
+    assert_eq!(ix.subtree_slots(dense(&ix, 9)), vec![dense(&ix, 9)]);
 }
 
 #[test]
@@ -54,20 +68,20 @@ fn rename_new_moves_child_in_adjacency() {
     // move b from a (6) to c (9): rename-old then rename-new like the journal emits
     ix.apply_event(&event(10, 7, 6, "b", EventKind::RenameOld, FILE_ATTRIBUTE_DIRECTORY));
     ix.apply_event(&event(11, 7, 9, "b", EventKind::RenameNew, FILE_ATTRIBUTE_DIRECTORY));
-    let mut under_a = ix.subtree_slots(6);
+    let mut under_a = ix.subtree_slots(dense(&ix, 6));
     under_a.sort_unstable();
-    assert_eq!(under_a, vec![6]);
-    let mut under_c = ix.subtree_slots(9);
+    assert_eq!(under_a, dense_all(&ix, &[6]));
+    let mut under_c = ix.subtree_slots(dense(&ix, 9));
     under_c.sort_unstable();
-    assert_eq!(under_c, vec![7, 8, 9]);
+    assert_eq!(under_c, dense_all(&ix, &[7, 8, 9]));
 }
 
 #[test]
 fn delete_removes_subtree_root_from_parent() {
     let mut ix = fixture();
     ix.apply_event(&event(10, 7, 6, "b", EventKind::Delete, FILE_ATTRIBUTE_DIRECTORY));
-    let under_a = ix.subtree_slots(6);
-    assert_eq!(under_a, vec![6]);
+    let under_a = ix.subtree_slots(dense(&ix, 6));
+    assert_eq!(under_a, dense_all(&ix, &[6]));
 }
 
 #[test]
@@ -75,25 +89,26 @@ fn hardlink_second_parent_also_enumerates() {
     let mut ix = fixture();
     // hardlink x.txt (slot 8) also into c (9) under the same name
     ix.apply_event(&event(10, 8, 9, "x.txt", EventKind::HardlinkChange, 0x20));
-    let mut under_c = ix.subtree_slots(9);
+    let mut under_c = ix.subtree_slots(dense(&ix, 9));
     under_c.sort_unstable();
-    assert_eq!(under_c, vec![8, 9]);
+    assert_eq!(under_c, dense_all(&ix, &[8, 9]));
     // removing one link keeps the other visible
     ix.apply_event(&event(11, 8, 9, "x.txt", EventKind::RenameOld, 0x20));
-    let mut under_a = ix.subtree_slots(6);
+    let mut under_a = ix.subtree_slots(dense(&ix, 6));
     under_a.sort_unstable();
-    assert_eq!(under_a, vec![6, 7, 8]);
-    assert_eq!(ix.subtree_slots(9), vec![9]);
+    assert_eq!(under_a, dense_all(&ix, &[6, 7, 8]));
+    assert_eq!(ix.subtree_slots(dense(&ix, 9)), vec![dense(&ix, 9)]);
 }
 
 #[test]
 fn subtree_size_counts_match_enumeration() {
     let ix = fixture();
-    for slot in [5usize, 6, 7, 8, 9] {
+    for recno in [5u64, 6, 7, 8, 9] {
+        let slot = dense(&ix, recno);
         assert_eq!(
             ix.subtree_size(slot),
             ix.subtree_slots(slot).len(),
-            "slot {slot}"
+            "slot {recno}"
         );
     }
 }
@@ -104,16 +119,18 @@ fn subtree_size_tracks_rename_and_delete() {
     // move b(7) with x.txt(8) from a(6) to c(9)
     ix.apply_event(&event(10, 7, 6, "b", EventKind::RenameOld, FILE_ATTRIBUTE_DIRECTORY));
     ix.apply_event(&event(11, 7, 9, "b", EventKind::RenameNew, FILE_ATTRIBUTE_DIRECTORY));
-    assert_eq!(ix.subtree_size(6), ix.subtree_slots(6).len());
-    assert_eq!(ix.subtree_size(9), ix.subtree_slots(9).len());
-    assert_eq!(ix.subtree_size(5), ix.subtree_slots(5).len());
+    for recno in [6u64, 9, 5] {
+        let slot = dense(&ix, recno);
+        assert_eq!(ix.subtree_size(slot), ix.subtree_slots(slot).len());
+    }
     // delete x.txt(8)
     ix.apply_event(&event(12, 8, 7, "x.txt", EventKind::Delete, 0));
-    for slot in [5usize, 6, 7, 9] {
+    for recno in [5u64, 6, 7, 9] {
+        let slot = dense(&ix, recno);
         assert_eq!(
             ix.subtree_size(slot),
             ix.subtree_slots(slot).len(),
-            "slot {slot} after delete"
+            "slot {recno} after delete"
         );
     }
 }

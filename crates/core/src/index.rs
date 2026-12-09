@@ -119,6 +119,18 @@ pub struct Index {
     name_first_slot: Vec<u32>,
     name_extra_slots: std::collections::HashMap<u32, Vec<u32>>,
     children: std::collections::HashMap<u32, Vec<u32>>,
+    /// Dense-slot indirection. `slot_map` is indexed by MFT record number
+    /// and holds the dense node index or NONE; `nodes` only ever holds
+    /// records that exist, so free MFT records cost 4 bytes here instead
+    /// of a full Node. `dense_recno` is the reverse map, needed to
+    /// invalidate `slot_map` when a dense slot is recycled. Recycling is
+    /// FIFO through `free_dense`/`free_head`, which maximizes the reuse
+    /// delay so stale links almost always land on empty slots rather
+    /// than unrelated live ones.
+    slot_map: Vec<u32>,
+    dense_recno: Vec<u32>,
+    free_dense: Vec<u32>,
+    free_head: usize,
     /// Descendant count per slot, excluding the slot itself; subtree size of
     /// a root is `desc_count[root] + 1`. Maintained incrementally: every link
     /// add/remove propagates the child's current subtree weight along the
@@ -142,6 +154,10 @@ impl Index {
             name_first_slot: Vec::new(),
             name_extra_slots: std::collections::HashMap::new(),
             children: std::collections::HashMap::new(),
+            slot_map: Vec::new(),
+            dense_recno: Vec::new(),
+            free_dense: Vec::new(),
+            free_head: 0,
             desc_count: Vec::new(),
         }
     }
@@ -252,11 +268,48 @@ impl Index {
         self.usn_overrides.insert(slot as u32, usn);
     }
 
-    fn ensure_slot(&mut self, slot: usize) {
-        if slot >= self.nodes.len() {
-            self.nodes.resize(slot + 1, Node::default());
-            self.desc_count.resize(slot + 1, 0);
+    fn dense_alloc(&mut self, recno: usize) -> usize {
+        if recno < self.slot_map.len() {
+            let existing = self.slot_map[recno];
+            if existing != u32::MAX {
+                return existing as usize;
+            }
+        } else {
+            self.slot_map.resize(recno + 1, u32::MAX);
         }
+        let dense = if self.free_head < self.free_dense.len() {
+            let d = self.free_dense[self.free_head] as usize;
+            self.free_head += 1;
+            if self.free_head == self.free_dense.len() {
+                self.free_dense.clear();
+                self.free_head = 0;
+            }
+            self.usn_overrides.remove(&(d as u32));
+            d
+        } else {
+            self.nodes.push(Node::default());
+            self.desc_count.push(0);
+            self.dense_recno.push(0);
+            self.nodes.len() - 1
+        };
+        self.slot_map[recno] = dense as u32;
+        self.dense_recno[dense] = recno as u32;
+        dense
+    }
+
+    /// Read-only frn-to-slot translation for callers outside the index.
+    /// Returns None when the record number has no live dense slot.
+    pub fn lookup_frn(&self, frn: u64) -> Option<usize> {
+        let recno = frn_slot(frn);
+        let dense = *self.slot_map.get(recno)?;
+        if dense == u32::MAX {
+            return None;
+        }
+        let slot = dense as usize;
+        if self.nodes[slot].sequence != frn_seq(frn) {
+            return None;
+        }
+        Some(slot)
     }
 
     fn index_link_name(&mut self, slot: usize, name: u32) {
@@ -326,6 +379,9 @@ impl Index {
     pub fn shrink_to_fit(&mut self) {
         self.nodes.shrink_to_fit();
         self.desc_count.shrink_to_fit();
+        self.slot_map.shrink_to_fit();
+        self.dense_recno.shrink_to_fit();
+        self.free_dense.shrink_to_fit();
         self.names.shrink_to_fit();
         self.extra_links.shrink_to_fit();
         self.reparse_tags.shrink_to_fit();
@@ -354,6 +410,8 @@ impl Index {
             ("children_data", children_data),
             ("children_shell", children_shell),
             ("desc_count", self.desc_count.capacity() * 4),
+            ("slot_map", self.slot_map.capacity() * 4),
+            ("dense_recno", self.dense_recno.capacity() * 4),
             ("name_first_slot", self.name_first_slot.capacity() * 4),
             ("name_extra_slots", self.name_extra_slots.len() * 32),
         ]
@@ -418,15 +476,14 @@ impl Index {
     }
 
     pub fn valid(&self, frn: u64) -> bool {
-        let slot = frn_slot(frn);
-        slot < self.nodes.len()
-            && self.nodes[slot].sequence == frn_seq(frn)
-            && self.nodes[slot].flags.contains(NodeFlags::IN_USE)
+        let Some(slot) = self.lookup_frn(frn) else {
+            return false;
+        };
+        self.nodes[slot].flags.contains(NodeFlags::IN_USE)
     }
 
     pub fn upsert_record(&mut self, frn: u64, data: &RecordData) {
-        let slot = frn_slot(frn);
-        self.ensure_slot(slot);
+        let slot = self.dense_alloc(frn_slot(frn));
         let old_links = self.links_of(slot);
         for link in old_links {
             self.unindex_link_name(slot, link.name);
@@ -440,11 +497,24 @@ impl Index {
                 win32_parents.insert(frn_slot(*parent));
             }
         }
+        // Dense-translate every referenced parent record number up front:
+        // links store dense slots, so each parent frn needs a stable dense
+        // id whether or not its own record has been ingested yet.
+        let mut parent_dense: std::collections::HashMap<usize, usize> =
+            std::collections::HashMap::new();
+        for (parent, _name, _ns) in &data.names {
+            let recno = frn_slot(*parent);
+            if !parent_dense.contains_key(&recno) {
+                let d = self.dense_alloc(recno);
+                parent_dense.insert(recno, d);
+            }
+        }
         let mut seen = std::collections::HashSet::new();
         for (parent, name, ns) in &data.names {
-            let pslot = frn_slot(*parent);
+            let precno = frn_slot(*parent);
+            let pslot = parent_dense[&precno];
             let is_win32class = *ns == 1 || *ns == 3 || *ns == 0;
-            if !is_win32class && win32_parents.contains(&pslot) {
+            if !is_win32class && win32_parents.contains(&precno) {
                 continue;
             }
             let nid = self.names.intern(name);
@@ -677,10 +747,9 @@ impl Index {
         modified: i64,
         attrs: u32,
     ) -> bool {
-        let slot = frn_slot(frn);
-        if slot >= self.nodes.len() {
+        let Some(slot) = self.lookup_frn(frn) else {
             return false;
-        }
+        };
         let node = &mut self.nodes[slot];
         if !node.flags.contains(NodeFlags::IN_USE) || node.sequence != frn_seq(frn) {
             return false;
@@ -696,9 +765,8 @@ impl Index {
     }
 
     pub fn apply_event(&mut self, ev: &IndexEvent) -> bool {
-        let slot = frn_slot(ev.frn);
+        let slot = self.dense_alloc(frn_slot(ev.frn));
         let seq = frn_seq(ev.frn);
-        self.ensure_slot(slot);
         if ev.usn <= self.last_usn_of(slot) {
             return false;
         }
@@ -719,7 +787,7 @@ impl Index {
                 self.nodes[slot].flags.set(NodeFlags::META_STALE, true);
                 self.set_last_usn(slot, ev.usn);
                 let nid = self.names.intern(&ev.name);
-                let parent = frn_slot(ev.parent_frn) as u32;
+                let parent = self.dense_alloc(frn_slot(ev.parent_frn)) as u32;
                 self.add_link(slot, Link { parent, name: nid });
             }
             EventKind::RenameOld => {
@@ -727,7 +795,7 @@ impl Index {
                     return false;
                 }
                 let nid = self.names.intern(&ev.name);
-                let parent = frn_slot(ev.parent_frn) as u32;
+                let parent = self.dense_alloc(frn_slot(ev.parent_frn)) as u32;
                 self.set_last_usn(slot, ev.usn);
                 self.remove_link(slot, parent, nid);
             }
@@ -735,10 +803,17 @@ impl Index {
                 if !occupied || !seq_match {
                     return false;
                 }
-                let seq_keep = self.nodes[slot].sequence;
                 self.clear_slot(slot);
-                self.nodes[slot].sequence = seq_keep;
-                self.set_last_usn(slot, ev.usn);
+                // Recycle the dense slot: invalidate the record-number
+                // mapping and return the slot to the free pool. Later
+                // events for this record number allocate a fresh dense
+                // slot, which starts empty and rejects stale operations
+                // on occupancy checks — no sequence carry-over needed.
+                let recno = self.dense_recno[slot] as usize;
+                if recno < self.slot_map.len() && self.slot_map[recno] == slot as u32 {
+                    self.slot_map[recno] = u32::MAX;
+                }
+                self.free_dense.push(slot as u32);
             }
             EventKind::Modify => {
                 if !occupied || !seq_match {
