@@ -8,7 +8,21 @@ pub struct Interner {
     table: Vec<u32>,
     mask: usize,
     used: usize,
-    trigram_postings: std::collections::HashMap<u32, Vec<u32>>,
+    /// Trigram postings in three lifecycle stages, because the index is
+    /// built in bulk at scan time and then trickles:
+    /// - before finalize: (trigram, id) pairs collect flat in `pending`
+    /// - finalize sorts them once into CSR layout (`csr_keys` sorted
+    ///   unique trigrams, `csr_offsets`/`csr_data` the flat postings)
+    /// - post-finalize insertions go to the tiny `overflow` map
+    /// The per-trigram Vec-of-Vecs layout this replaces cost ~40 bytes of
+    /// overhead per distinct trigram plus doubling waste; CSR is one
+    /// contiguous array and binary-searched keys.
+    pending_trigrams: Vec<(u32, u32)>,
+    csr_keys: Vec<u32>,
+    csr_offsets: Vec<u32>,
+    csr_data: Vec<u32>,
+    csr_built: bool,
+    overflow: std::collections::HashMap<u32, Vec<u32>>,
 }
 
 const EMPTY: u32 = u32::MAX;
@@ -172,26 +186,29 @@ impl Interner {
     }
 
     pub fn heap_bytes(&self) -> usize {
-        let posting_bytes: usize = self
-            .trigram_postings
+        let overflow_bytes: usize = self
+            .overflow
             .values()
             .map(|postings| postings.capacity() * 4)
             .sum();
         self.buf.capacity()
             + self.spans.capacity() * 8
             + self.table.capacity() * 4
-            + self.trigram_postings.capacity()
-                * (std::mem::size_of::<u32>() + std::mem::size_of::<Vec<u32>>())
-            + posting_bytes
+            + self.csr_keys.capacity() * 4
+            + self.csr_offsets.capacity() * 4
+            + self.csr_data.capacity() * 4
+            + self.pending_trigrams.capacity() * 8
+            + overflow_bytes
     }
 
     pub fn shrink_to_fit(&mut self) {
         self.buf.shrink_to_fit();
         self.spans.shrink_to_fit();
-        self.trigram_postings.shrink_to_fit();
-        for postings in self.trigram_postings.values_mut() {
-            postings.shrink_to_fit();
-        }
+        self.pending_trigrams.shrink_to_fit();
+        self.csr_keys.shrink_to_fit();
+        self.csr_offsets.shrink_to_fit();
+        self.csr_data.shrink_to_fit();
+        self.overflow.shrink_to_fit();
     }
 
     fn ascii_search_unit(unit: u16) -> Option<u16> {
@@ -228,8 +245,117 @@ impl Interner {
     }
 
     fn index_trigrams(&mut self, id: u32, units: &[u16]) {
-        for trigram in Self::ascii_trigrams(units) {
-            self.trigram_postings.entry(trigram).or_default().push(id);
+        if self.csr_built {
+            for trigram in Self::ascii_trigrams(units) {
+                self.overflow.entry(trigram).or_default().push(id);
+            }
+        } else {
+            for trigram in Self::ascii_trigrams(units) {
+                self.pending_trigrams.push((trigram, id));
+            }
+        }
+    }
+
+    /// Build the CSR postings layout once, after bulk ingestion. Pairs are
+    /// sorted by trigram, so each trigram's postings occupy one contiguous
+    /// run of `csr_data`; `csr_offsets` marks run boundaries and `csr_keys`
+    /// the sorted unique trigrams. Idempotent and cheap when nothing new
+    /// arrived.
+    pub fn finalize_trigrams(&mut self) {
+        if self.pending_trigrams.is_empty() && self.overflow.is_empty() {
+            self.csr_built = true;
+            return;
+        }
+        let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(
+            self.csr_data.len()
+                + self.pending_trigrams.len()
+                + self.overflow.values().map(|v| v.len()).sum::<usize>(),
+        );
+        for (i, &tri) in self.csr_keys.iter().enumerate() {
+            let start = self.csr_offsets[i] as usize;
+            let end = self.csr_offsets[i + 1] as usize;
+            for &id in &self.csr_data[start..end] {
+                pairs.push((tri, id));
+            }
+        }
+        pairs.append(&mut self.pending_trigrams);
+        for (&tri, ids) in self.overflow.iter() {
+            for &id in ids {
+                pairs.push((tri, id));
+            }
+        }
+        self.overflow.clear();
+        pairs.sort_unstable();
+        self.csr_keys.clear();
+        self.csr_offsets.clear();
+        self.csr_data.clear();
+        self.csr_keys.reserve(pairs.len() / 4);
+        self.csr_offsets.reserve(pairs.len() / 4 + 1);
+        self.csr_data.reserve(pairs.len());
+        // offsets has keys.len()+1 entries: run i spans
+        // [offsets[i], offsets[i+1]). Push the end offset of each run as
+        // its trigram closes, starting from an implicit zero.
+        self.csr_offsets.push(0);
+        let mut last: Option<u32> = None;
+        for (tri, id) in pairs {
+            if last != Some(tri) {
+                if last.is_some() {
+                    self.csr_offsets.push(self.csr_data.len() as u32);
+                }
+                self.csr_keys.push(tri);
+                last = Some(tri);
+            }
+            self.csr_data.push(id);
+        }
+        self.csr_offsets.push(self.csr_data.len() as u32);
+        debug_assert_eq!(self.csr_offsets.len(), self.csr_keys.len() + 1);
+        self.csr_built = true;
+    }
+
+    /// Zero-copy postings access: CSR runs and overflow lists are both
+    /// contiguous, so the common cases borrow. Only a trigram present in
+    /// both (inserted before AND after finalize) concatenates.
+    fn postings_slice(&self, trigram: u32) -> Option<std::borrow::Cow<'_, [u32]>> {
+        // Pre-finalize state: pairs sit unsorted in `pending`, so a lookup
+        // is a linear scan. Production never queries there (scan_volume
+        // finalizes before serving), but correctness must not depend on
+        // finalization having run — tests build indexes without scanning.
+        if !self.csr_built {
+            let mut out: Vec<u32> = self
+                .pending_trigrams
+                .iter()
+                .filter(|&(tri, _)| *tri == trigram)
+                .map(|&(_, id)| id)
+                .collect();
+            if let Some(list) = self.overflow.get(&trigram) {
+                out.extend_from_slice(list);
+            }
+            return if out.is_empty() {
+                None
+            } else {
+                Some(std::borrow::Cow::Owned(out))
+            };
+        }
+        let csr_run = self
+            .csr_keys
+            .binary_search(&trigram)
+            .ok()
+            .map(|i| {
+                let start = self.csr_offsets[i] as usize;
+                let end = self.csr_offsets[i + 1] as usize;
+                &self.csr_data[start..end]
+            });
+        let ov = self.overflow.get(&trigram);
+        match (csr_run, ov) {
+            (None, None) => None,
+            (Some(run), None) => Some(std::borrow::Cow::Borrowed(run)),
+            (None, Some(list)) => Some(std::borrow::Cow::Borrowed(list.as_slice())),
+            (Some(run), Some(list)) => {
+                let mut merged = Vec::with_capacity(run.len() + list.len());
+                merged.extend_from_slice(run);
+                merged.extend_from_slice(list);
+                Some(std::borrow::Cow::Owned(merged))
+            }
         }
     }
 
@@ -314,7 +440,7 @@ impl Interner {
         }
         let mut best: Option<usize> = None;
         for trigram in trigrams {
-            match self.trigram_postings.get(&trigram) {
+            match self.postings_slice(trigram) {
                 None => return Some(0),
                 Some(postings) => {
                     best = Some(best.map_or(postings.len(), |b| b.min(postings.len())));
@@ -332,16 +458,20 @@ impl Interner {
         let words = (n as usize + 63) / 64;
         let trigrams = Self::ascii_trigrams(needle_up);
         if !trigrams.is_empty() {
-            let mut candidates: Option<&[u32]> = None;
+            let mut candidates: Option<std::borrow::Cow<'_, [u32]>> = None;
             for trigram in trigrams {
-                let Some(postings) = self.trigram_postings.get(&trigram) else {
+                let Some(postings) = self.postings_slice(trigram) else {
                     return Some(vec![0u64; words]);
                 };
-                if candidates.is_none_or(|current| postings.len() < current.len()) {
+                if candidates
+                    .as_ref()
+                    .is_none_or(|current| postings.len() < current.len())
+                {
                     candidates = Some(postings);
                 }
             }
-            let candidates = candidates.unwrap_or(&[]);
+            let candidates = candidates.unwrap_or(std::borrow::Cow::Borrowed(&[]));
+            let candidates: &[u32] = &candidates;
             let mut bits = vec![0u64; words];
             let nthreads = std::thread::available_parallelism()
                 .map(|t| t.get())

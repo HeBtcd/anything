@@ -941,10 +941,14 @@ impl Index {
 
         if phase_timing {
             eprintln!(
-                "phases: input={:?} scan={:?} scan_input_len={}",
+                "phases: input={:?} scan={:?} scan_input_len={} use_postings={} subtree={} pcost={} bitspop={}",
                 t1 - t0,
                 t0.elapsed() - (t1 - t0),
-                scan_input_len
+                scan_input_len,
+                use_postings,
+                subtree_size,
+                postings_cost,
+                bits.iter().map(|w| w.count_ones()).sum::<u32>()
             );
         }
         (total, matched, scan_input_len)

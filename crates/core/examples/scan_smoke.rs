@@ -29,6 +29,9 @@ fn main() {
         peak_private_bytes() / 1048576,
         scan.index.slot_count()
     );
+    for (name, bytes) in scan.index.memory_breakdown() {
+        println!("mem {name}: {}MB", bytes / 1048576);
+    }
     println!(
         "node_size_bytes={}",
         std::mem::size_of::<anything_core::index::Node>()

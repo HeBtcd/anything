@@ -325,6 +325,7 @@ impl Index {
 
     pub fn shrink_to_fit(&mut self) {
         self.nodes.shrink_to_fit();
+        self.desc_count.shrink_to_fit();
         self.names.shrink_to_fit();
         self.extra_links.shrink_to_fit();
         self.reparse_tags.shrink_to_fit();
@@ -334,6 +335,28 @@ impl Index {
         for slots in self.name_extra_slots.values_mut() {
             slots.shrink_to_fit();
         }
+    }
+
+
+    /// Per-structure heap accounting, bytes including capacity waste where
+    /// measurable. Exists so memory optimization targets by measurement
+    /// rather than estimate.
+    pub fn memory_breakdown(&self) -> Vec<(&'static str, usize)> {
+        let children_data: usize = self
+            .children
+            .values()
+            .map(|v| v.capacity() * 4)
+            .sum();
+        let children_shell: usize = self.children.len() * (4 + 24 + 8);
+        vec![
+            ("nodes", self.nodes.capacity() * std::mem::size_of::<Node>()),
+            ("interner", self.names.heap_bytes()),
+            ("children_data", children_data),
+            ("children_shell", children_shell),
+            ("desc_count", self.desc_count.capacity() * 4),
+            ("name_first_slot", self.name_first_slot.capacity() * 4),
+            ("name_extra_slots", self.name_extra_slots.len() * 32),
+        ]
     }
 
     pub fn structural_live_bytes(&self) -> usize {

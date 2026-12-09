@@ -190,6 +190,7 @@ pub fn scan_volume(vol: &Volume, volume_guid: [u8; 16]) -> ScanResult<ColdScan> 
     }
 
     outcome.records_scanned = recno;
+    index.names.finalize_trigrams();
     index.shrink_to_fit();
     Ok(ColdScan {
         index,
