@@ -292,6 +292,7 @@ fn serve_conn(stream: TcpStream, shared: Arc<Shared>) -> Result<()> {
     let sock = socket2::SockRef::from(&stream);
     let _ = sock.set_send_buffer_size(4 << 20);
     let _ = sock.set_recv_buffer_size(4 << 20);
+    let _ = sock.set_nodelay(true);
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut writer = stream;
     let mut line = String::new();
@@ -815,6 +816,7 @@ pub fn call_daemon(
         let sock = socket2::SockRef::from(&stream);
         let _ = sock.set_send_buffer_size(4 << 20);
         let _ = sock.set_recv_buffer_size(4 << 20);
+        let _ = sock.set_nodelay(true);
     }
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(30)))
@@ -911,6 +913,87 @@ pub fn query_daemon_with_find(
     limit: usize,
 ) -> std::result::Result<DaemonResponse, &'static str> {
     call_daemon(volspec, find_request(globs, iglobs, find_args, limit))
+}
+
+/// Streaming consumption of the NUL-framed hit blob: bytes are read as
+/// they arrive and each completed hit is passed to `on_hit` immediately,
+/// so presentation and printing overlap the transfer instead of waiting
+/// for the full blob. The wire format is unchanged — hits_bytes still
+/// frames the stream exactly — because hit bytes are position-independent.
+/// Returns the metadata line. Used by the plain CLI print path; structured
+/// consumers keep the buffered variant.
+pub fn query_daemon_scoped_streaming(
+    volspec: &str,
+    globs: &[String],
+    iglobs: &[String],
+    find_args: &FindArgs,
+    roots: &[SearchRoot],
+    limit: usize,
+    rg_filters: bool,
+    on_hit: &mut dyn FnMut(&[u8]),
+) -> std::result::Result<serde_json::Value, &'static str> {
+    let mut req = find_request_with_roots(globs, iglobs, find_args, roots, limit, rg_filters);
+    let sf = state_file(volspec).map_err(|_| "state_path")?;
+    let state: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(sf).map_err(|_| "state_read")?)
+            .map_err(|_| "state_parse")?;
+    let port = state
+        .get("port")
+        .and_then(|p| p.as_u64())
+        .ok_or("state_incomplete")? as u16;
+    let token = state
+        .get("token")
+        .and_then(|t| t.as_str())
+        .ok_or("state_incomplete")?;
+    req.as_object_mut()
+        .ok_or("bad_request")?
+        .insert("token".to_string(), serde_json::json!(token));
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).map_err(|_| "connect")?;
+    {
+        let sock = socket2::SockRef::from(&stream);
+        let _ = sock.set_send_buffer_size(4 << 20);
+        let _ = sock.set_recv_buffer_size(4 << 20);
+        let _ = sock.set_nodelay(true);
+    }
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+        .map_err(|_| "connect")?;
+    use std::io::Write as _;
+    writeln!(stream, "{}", req).map_err(|_| "write")?;
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).map_err(|_| "read")?;
+    let meta: serde_json::Value = serde_json::from_str(&line).map_err(|_| "response_parse")?;
+    let hits_bytes = meta
+        .get("hits_bytes")
+        .and_then(|h| h.as_u64())
+        .unwrap_or(0) as usize;
+    if hits_bytes > 0 {
+        use std::io::Read as _;
+        let mut carry: Vec<u8> = Vec::new();
+        let mut chunk = vec![0u8; 1 << 20];
+        let mut remaining = hits_bytes;
+        while remaining > 0 {
+            let want = remaining.min(chunk.len());
+            let n = reader.read(&mut chunk[..want]).map_err(|_| "read")?;
+            if n == 0 {
+                return Err("read");
+            }
+            remaining -= n;
+            carry.extend_from_slice(&chunk[..n]);
+            let mut start = 0usize;
+            for (i, b) in carry.iter().enumerate() {
+                if *b == 0 {
+                    if i > start {
+                        on_hit(&carry[start..i]);
+                    }
+                    start = i + 1;
+                }
+            }
+            carry.drain(..start);
+        }
+    }
+    Ok(meta)
 }
 
 pub fn query_daemon_scoped(

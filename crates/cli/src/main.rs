@@ -453,20 +453,28 @@ fn presented_hit_into(
     // `\` in the relative part becomes `/` first, then rg mode rewrites
     // every `/` in the joined presentation to `\`. Net effect per mode:
     // find: `\` -> `/` in relative, display untouched; rg: all `\`.
+    // Bulk segment copies between separators: the byte-at-a-time push loop
+    // this replaces cost over a nanosecond per byte on multi-hundred-megabyte
+    // enumerations; memcpy segments run at memory bandwidth.
+    fn write_converted(buf: &mut Vec<u8>, s: &str, from: u8, to: u8) {
+        let mut rest = s.as_bytes();
+        while let Some(pos) = rest.iter().position(|&b| b == from) {
+            buf.extend_from_slice(&rest[..pos]);
+            buf.push(to);
+            rest = &rest[pos + 1..];
+        }
+        buf.extend_from_slice(rest);
+    }
     fn write_relative(buf: &mut Vec<u8>, s: &str, rg: bool) {
         if rg {
             buf.extend_from_slice(s.as_bytes());
         } else {
-            for &b in s.as_bytes() {
-                buf.push(if b == b'\\' { b'/' } else { b });
-            }
+            write_converted(buf, s, b'\\', b'/');
         }
     }
     fn write_display(buf: &mut Vec<u8>, s: &str, rg: bool) {
         if rg {
-            for &b in s.as_bytes() {
-                buf.push(if b == b'/' { b'\\' } else { b });
-            }
+            write_converted(buf, s, b'/', b'\\');
         } else {
             buf.extend_from_slice(s.as_bytes());
         }
@@ -599,6 +607,63 @@ fn run_scoped_search(
     }
     let cli_timing = std::env::var_os("ANYTHING_CLI_TIMING").is_some();
     let tc0 = std::time::Instant::now();
+    // Streaming print path: hits are presented and written as their bytes
+    // arrive, so printing overlaps the transfer instead of serializing
+    // after it. Structured (json) output keeps the buffered path because
+    // it needs the whole response before encoding.
+    if !json {
+        use std::io::Write as _;
+        let stdout = std::io::stdout();
+        let mut out = stdout.lock();
+        let mut buf: Vec<u8> = Vec::with_capacity(1 << 20);
+        let streamed = daemon::query_daemon_scoped_streaming(
+            volume,
+            globs,
+            iglobs,
+            &effective_find_args,
+            roots,
+            max_results,
+            mode == SearchMode::Rg,
+            &mut |hit: &[u8]| {
+                if let Ok(path) = std::str::from_utf8(hit) {
+                    presented_hit_into(mode, volume, roots, path, &mut buf);
+                    buf.push(b'\n');
+                    if buf.len() >= (1 << 20) {
+                        let _ = out.write_all(&buf);
+                        buf.clear();
+                    }
+                }
+            },
+        );
+        match streamed {
+            Ok(meta) if meta.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
+                if !buf.is_empty() {
+                    let _ = out.write_all(&buf);
+                }
+                let _ = out.flush();
+                if cli_timing {
+                    eprintln!("cli: streamed_wall={:?}", tc0.elapsed());
+                }
+                eprintln!(
+                    "total_matches={} query_ms={} health={} (daemon)",
+                    meta.get("total_matches").and_then(|t| t.as_u64()).unwrap_or(0),
+                    meta.get("query_ms").and_then(|t| t.as_f64()).unwrap_or(0.0),
+                    meta.get("health").and_then(|t| t.as_str()).unwrap_or("?"),
+                );
+                return Ok(());
+            }
+            Ok(meta) => {
+                eprintln!("{}", serde_json::to_string(&meta)?);
+                std::process::exit(2);
+            }
+            Err(phase)
+                if matches!(
+                    phase,
+                    "connect" | "state_read" | "state_path" | "state_incomplete"
+                ) => {}
+            Err(phase) => err_exit(daemon_phase_error(phase, volume)),
+        }
+    }
     match daemon::query_daemon_scoped(
         volume,
         globs,
