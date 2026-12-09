@@ -20,7 +20,18 @@ pub struct Interner {
     pending_trigrams: Vec<(u32, u32)>,
     csr_keys: Vec<u32>,
     csr_offsets: Vec<u32>,
-    csr_data: Vec<u32>,
+    /// Delta-varint compressed postings: ids are strictly ascending inside
+    /// each run (the finalize sort is by (trigram, id)), so the first entry
+    /// is the id itself and every following entry the gap to its
+    /// predecessor, 7 bits per byte with the top bit continuing. Trigram
+    /// postings are the interner's dominant memory — four bytes per id
+    /// uncompressed — while clustered dense slots gap small, so most ids
+    /// cost one or two bytes here. Mutation is unaffected by construction:
+    /// post-finalize insertions never touch CSR, they go to `overflow`.
+    csr_data: Vec<u8>,
+    /// Posting count per run: length queries (the scan-strategy cost
+    /// estimator) must not pay a decode to learn how long a run is.
+    csr_counts: Vec<u32>,
     csr_built: bool,
     overflow: std::collections::HashMap<u32, Vec<u32>>,
 }
@@ -196,9 +207,31 @@ impl Interner {
             + self.table.capacity() * 4
             + self.csr_keys.capacity() * 4
             + self.csr_offsets.capacity() * 4
-            + self.csr_data.capacity() * 4
+            + self.csr_data.capacity()
+            + self.csr_counts.capacity() * 4
             + self.pending_trigrams.capacity() * 8
             + overflow_bytes
+    }
+
+    /// Interner memory decomposition: name bytes, span metadata, hash
+    /// table, and the trigram postings index (CSR plus overflow). Exists so
+    /// compression targets the real whale rather than the visible total.
+    pub fn memory_breakdown(&self) -> Vec<(&'static str, usize)> {
+        let overflow_bytes: usize = self
+            .overflow
+            .values()
+            .map(|postings| postings.capacity() * 4)
+            .sum();
+        vec![
+            ("buf", self.buf.capacity()),
+            ("spans", self.spans.capacity() * 8),
+            ("table", self.table.capacity() * 4),
+            ("csr_keys", self.csr_keys.capacity() * 4),
+            ("csr_offsets", self.csr_offsets.capacity() * 4),
+            ("csr_data", self.csr_data.capacity()),
+            ("csr_counts", self.csr_counts.capacity() * 4),
+            ("overflow", overflow_bytes),
+        ]
     }
 
     pub fn shrink_to_fit(&mut self) {
@@ -208,6 +241,7 @@ impl Interner {
         self.csr_keys.shrink_to_fit();
         self.csr_offsets.shrink_to_fit();
         self.csr_data.shrink_to_fit();
+        self.csr_counts.shrink_to_fit();
         self.overflow.shrink_to_fit();
     }
 
@@ -256,6 +290,49 @@ impl Interner {
         }
     }
 
+    fn write_varint(out: &mut Vec<u8>, mut v: u32) {
+        loop {
+            let b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v == 0 {
+                out.push(b);
+                return;
+            }
+            out.push(b | 0x80);
+        }
+    }
+
+    /// Decode one compressed run into ascending ids. Runs are short for the
+    /// rare trigrams that steer queries, and the verification walk pays this
+    /// once per query — not per candidate — so the decode is not the hot
+    /// cost it may appear.
+    fn decode_run(bytes: &[u8], count: usize) -> Vec<u32> {
+        let mut out = Vec::with_capacity(count);
+        let mut pos = 0usize;
+        let mut acc = 0u32;
+        while out.len() < count && pos < bytes.len() {
+            let mut shift = 0u32;
+            let mut v = 0u32;
+            loop {
+                let b = bytes[pos];
+                pos += 1;
+                v |= ((b & 0x7f) as u32) << shift;
+                if b & 0x80 == 0 {
+                    break;
+                }
+                shift += 7;
+            }
+            acc = acc.wrapping_add(v);
+            out.push(acc);
+        }
+        out
+    }
+
+    fn encode_run_push(out: &mut Vec<u8>, acc: &mut u32, id: u32) {
+        Self::write_varint(out, id.wrapping_sub(*acc));
+        *acc = id;
+    }
+
     /// Build the CSR postings layout once, after bulk ingestion. Pairs are
     /// sorted by trigram, so each trigram's postings occupy one contiguous
     /// run of `csr_data`; `csr_offsets` marks run boundaries and `csr_keys`
@@ -276,18 +353,26 @@ impl Interner {
             self.csr_data.reserve(self.pending_trigrams.len());
             self.csr_offsets.push(0);
             let mut last: Option<u32> = None;
+            let mut acc = 0u32;
+            let mut run_len = 0u32;
             for &(tri, id) in &self.pending_trigrams {
                 if last != Some(tri) {
                     if last.is_some() {
                         self.csr_offsets.push(self.csr_data.len() as u32);
+                        self.csr_counts.push(run_len);
                     }
                     self.csr_keys.push(tri);
                     last = Some(tri);
+                    acc = 0;
+                    run_len = 0;
                 }
-                self.csr_data.push(id);
+                Self::encode_run_push(&mut self.csr_data, &mut acc, id);
+                run_len += 1;
             }
             self.csr_offsets.push(self.csr_data.len() as u32);
+            self.csr_counts.push(run_len);
             debug_assert_eq!(self.csr_offsets.len(), self.csr_keys.len() + 1);
+            debug_assert_eq!(self.csr_counts.len(), self.csr_keys.len());
             self.pending_trigrams = Vec::new();
             self.csr_built = true;
             return;
@@ -300,7 +385,7 @@ impl Interner {
         for (i, &tri) in self.csr_keys.iter().enumerate() {
             let start = self.csr_offsets[i] as usize;
             let end = self.csr_offsets[i + 1] as usize;
-            for &id in &self.csr_data[start..end] {
+            for id in Self::decode_run(&self.csr_data[start..end], self.csr_counts[i] as usize) {
                 pairs.push((tri, id));
             }
         }
@@ -315,26 +400,35 @@ impl Interner {
         self.csr_keys.clear();
         self.csr_offsets.clear();
         self.csr_data.clear();
+        self.csr_counts.clear();
         self.csr_keys.reserve(pairs.len() / 4);
         self.csr_offsets.reserve(pairs.len() / 4 + 1);
-        self.csr_data.reserve(pairs.len());
+        self.csr_data.reserve(pairs.len() * 2);
         // offsets has keys.len()+1 entries: run i spans
         // [offsets[i], offsets[i+1]). Push the end offset of each run as
         // its trigram closes, starting from an implicit zero.
         self.csr_offsets.push(0);
         let mut last: Option<u32> = None;
+        let mut acc = 0u32;
+        let mut run_len = 0u32;
         for (tri, id) in pairs {
             if last != Some(tri) {
                 if last.is_some() {
                     self.csr_offsets.push(self.csr_data.len() as u32);
+                    self.csr_counts.push(run_len);
                 }
                 self.csr_keys.push(tri);
                 last = Some(tri);
+                acc = 0;
+                run_len = 0;
             }
-            self.csr_data.push(id);
+            Self::encode_run_push(&mut self.csr_data, &mut acc, id);
+            run_len += 1;
         }
         self.csr_offsets.push(self.csr_data.len() as u32);
+        self.csr_counts.push(run_len);
         debug_assert_eq!(self.csr_offsets.len(), self.csr_keys.len() + 1);
+        debug_assert_eq!(self.csr_counts.len(), self.csr_keys.len());
         self.csr_built = true;
     }
 
@@ -369,16 +463,16 @@ impl Interner {
             .map(|i| {
                 let start = self.csr_offsets[i] as usize;
                 let end = self.csr_offsets[i + 1] as usize;
-                &self.csr_data[start..end]
+                Self::decode_run(&self.csr_data[start..end], self.csr_counts[i] as usize)
             });
         let ov = self.overflow.get(&trigram);
         match (csr_run, ov) {
             (None, None) => None,
-            (Some(run), None) => Some(std::borrow::Cow::Borrowed(run)),
+            (Some(run), None) => Some(std::borrow::Cow::Owned(run)),
             (None, Some(list)) => Some(std::borrow::Cow::Borrowed(list.as_slice())),
             (Some(run), Some(list)) => {
                 let mut merged = Vec::with_capacity(run.len() + list.len());
-                merged.extend_from_slice(run);
+                merged.extend_from_slice(&run);
                 merged.extend_from_slice(list);
                 Some(std::borrow::Cow::Owned(merged))
             }
@@ -466,6 +560,22 @@ impl Interner {
         }
         let mut best: Option<usize> = None;
         for trigram in trigrams {
+            // Length only: the CSR run answers from its stored count — no
+            // decode — and only the overflow tail needs a lookup.
+            if self.csr_built {
+                let mut len = match self.csr_keys.binary_search(&trigram) {
+                    Ok(i) => self.csr_counts[i] as usize,
+                    Err(_) => 0,
+                };
+                if let Some(list) = self.overflow.get(&trigram) {
+                    len += list.len();
+                }
+                if len == 0 {
+                    return Some(0);
+                }
+                best = Some(best.map_or(len, |b| b.min(len)));
+                continue;
+            }
             match self.postings_slice(trigram) {
                 None => return Some(0),
                 Some(postings) => {

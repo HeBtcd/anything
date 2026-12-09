@@ -713,6 +713,56 @@ fn handle_request(
             .to_string();
             framed(body)
         }
+        Some("stats") => {
+            let ix = shared.index.read().unwrap();
+            let breakdown = ix.memory_breakdown();
+            let mut map = serde_json::Map::new();
+            let mut total = 0usize;
+            for (name, bytes) in breakdown {
+                total += bytes;
+                map.insert(name.to_string(), serde_json::json!(bytes));
+            }
+            // Self private bytes via psapi: the fragmentation verdict is
+            // private_bytes versus the structural sum, not either alone.
+            #[repr(C)]
+            struct Counters {
+                cb: u32,
+                page_faults: u32,
+                peak_ws: usize,
+                ws: usize,
+                quota_peak_paged: usize,
+                quota_paged: usize,
+                quota_peak_nonpaged: usize,
+                quota_nonpaged: usize,
+                pagefile: usize,
+                peak_pagefile: usize,
+            }
+            #[link(name = "psapi")]
+            unsafe extern "system" {
+                fn GetProcessMemoryInfo(p: isize, c: *mut Counters, cb: u32) -> i32;
+            }
+            unsafe extern "system" {
+                fn GetCurrentProcess() -> isize;
+            }
+            let (private_bytes, ws_bytes) = unsafe {
+                let mut c: Counters = std::mem::zeroed();
+                c.cb = std::mem::size_of::<Counters>() as u32;
+                if GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) != 0 {
+                    (c.pagefile as u64, c.ws as u64)
+                } else {
+                    (0, 0)
+                }
+            };
+            let body = serde_json::json!({
+                "ok": true,
+                "breakdown": serde_json::Value::Object(map),
+                "structural_total": total,
+                "private_bytes": private_bytes,
+                "working_set": ws_bytes,
+            })
+            .to_string();
+            framed(body)
+        }
         Some("since") => framed(handle_since(&req, shared)),
         Some("ping") => framed(serde_json::json!({"ok": true}).to_string()),
         _ => framed(err_json("unknown_op")),
