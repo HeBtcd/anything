@@ -625,13 +625,14 @@ fn run_scoped_search(
             max_results,
             mode == SearchMode::Rg,
             &mut |hit: &[u8]| {
-                if let Ok(path) = std::str::from_utf8(hit) {
-                    presented_hit_into(mode, volume, roots, path, &mut buf);
-                    buf.push(b'\n');
-                    if buf.len() >= (1 << 20) {
-                        let _ = out.write_all(&buf);
-                        buf.clear();
-                    }
+                // Bytes arrive already in presentation form: the daemon
+                // applies the transform inside parallel materialization,
+                // so the consumer is a pure pass-through.
+                buf.extend_from_slice(hit);
+                buf.push(b'\n');
+                if buf.len() >= (1 << 20) {
+                    let _ = out.write_all(&buf);
+                    buf.clear();
                 }
             },
         );

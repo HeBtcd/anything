@@ -351,6 +351,100 @@ pub struct Query {
     pub dirs: bool,
     pub rg_filters: bool,
     pub volume: Option<String>,
+    /// When set, hits materialize in client presentation form (display
+    /// prefixes, mode-specific separators) instead of canonical form —
+    /// the transform runs inside parallel materialization rather than
+    /// in the single-threaded consumer. Same inputs as the query itself
+    /// (roots, volume), so the flag is the only extra plumbing.
+    pub present_mode: Option<PresentMode>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PresentMode {
+    Find,
+    Rg,
+}
+
+/// Writes the client-presentation form of a canonical `\`-separated path.
+/// Exact port of the CLI's transform: display prefix joined to the
+/// root-relative part, separators converted per mode, volume-prefixed
+/// fallback for hits outside every root.
+pub fn present_hit_into(
+    mode: PresentMode,
+    volume: &str,
+    roots: &[SearchRoot],
+    path: &str,
+    buf: &mut Vec<u8>,
+) {
+    fn write_converted(buf: &mut Vec<u8>, s: &str, from: u8, to: u8) {
+        let mut rest = s.as_bytes();
+        while let Some(pos) = rest.iter().position(|&b| b == from) {
+            buf.extend_from_slice(&rest[..pos]);
+            buf.push(to);
+            rest = &rest[pos + 1..];
+        }
+        buf.extend_from_slice(rest);
+    }
+    fn write_relative(buf: &mut Vec<u8>, s: &str, rg: bool) {
+        if rg {
+            buf.extend_from_slice(s.as_bytes());
+        } else {
+            write_converted(buf, s, b'\\', b'/');
+        }
+    }
+    fn write_display(buf: &mut Vec<u8>, s: &str, rg: bool) {
+        if rg {
+            write_converted(buf, s, b'/', b'\\');
+        } else {
+            buf.extend_from_slice(s.as_bytes());
+        }
+    }
+    let rg = mode == PresentMode::Rg;
+    for root in roots {
+        let canonical = if root.canonical.len() > 1 {
+            root.canonical.trim_end_matches('\\')
+        } else {
+            root.canonical.as_str()
+        };
+        let relative: Option<&str> = if canonical == "\\" {
+            if path == "\\" || path == "\\." {
+                Some("")
+            } else {
+                Some(path.trim_start_matches('\\'))
+            }
+        } else if path == canonical {
+            Some("")
+        } else if root.is_dir {
+            let bytes = path.as_bytes();
+            if path.starts_with(canonical)
+                && bytes.len() > canonical.len()
+                && bytes[canonical.len()] == b'\\'
+            {
+                Some(&path[canonical.len() + 1..])
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let Some(relative) = relative else { continue };
+        let display = root.display.as_str();
+        write_display(buf, display, rg);
+        if !relative.is_empty() {
+            if !display.is_empty() && !display.ends_with('/') {
+                buf.push(if rg { b'\\' } else { b'/' });
+            }
+            write_relative(buf, relative, rg);
+        }
+        return;
+    }
+    buf.extend_from_slice(volume.as_bytes());
+    buf.push(b':');
+    if path == "\\" || path == "\\." {
+        buf.push(b'\\');
+    } else {
+        buf.extend_from_slice(path.as_bytes());
+    }
 }
 
 pub struct Hit {
@@ -1162,20 +1256,44 @@ impl Index {
             let mut scratch: Vec<u16> = Vec::with_capacity(64);
             let mut buf: Vec<u8> = Vec::with_capacity(chunk.len() * 48);
             let mut dropped = 0usize;
+            let mut canon: Vec<u8> = Vec::with_capacity(256);
             for &(slot, link_idx) in chunk {
                 let start = buf.len();
-                if self.path_into_buf(slot, link_idx, &mut dir_cache, &mut scratch, &mut buf).is_some() {
+                // Presentation mode: canonical bytes are built in a scratch
+                // buffer and transformed into the output, so the per-hit
+                // display/separator work runs inside parallel materialization
+                // instead of the single-threaded consumer.
+                let target: &mut Vec<u8> = if q.present_mode.is_some() {
+                    canon.clear();
+                    &mut canon
+                } else {
+                    &mut buf
+                };
+                if self.path_into_buf(slot, link_idx, &mut dir_cache, &mut scratch, target).is_some() {
                     if let Some(prefix) = &q.path_prefix {
-                        let path_units: Vec<u16> = buf[start..]
+                        let tstart = if q.present_mode.is_some() { 0 } else { start };
+                        let path_units: Vec<u16> = target[tstart..]
                             .iter()
                             .map(|&b| b as u16)
                             .collect();
                         let upath = upcase(&path_units);
                         if upath.len() < prefix.len() || upath[..prefix.len()] != prefix[..] {
-                            buf.truncate(start);
+                            if q.present_mode.is_none() {
+                                buf.truncate(start);
+                            }
                             dropped += 1;
                             continue;
                         }
+                    }
+                    if let Some(mode) = q.present_mode {
+                        let canon_str = String::from_utf8_lossy(&canon);
+                        present_hit_into(
+                            mode,
+                            q.volume.as_deref().unwrap_or(""),
+                            &q.roots,
+                            &canon_str,
+                            &mut buf,
+                        );
                     }
                     buf.push(0);
                 } else {
@@ -1213,6 +1331,104 @@ impl Index {
         }
     }
 
+    /// Streaming sibling of materialize_blob: identical byte output, but
+    /// completed chunks are emitted through `write_chunk` in scan order as
+    /// they finish, so transmission overlaps materialization instead of
+    /// starting after it. Returns (drops-adjusted total delta, bytes written).
+    fn materialize_blob_streaming(
+        &self,
+        matched: &[(usize, usize)],
+        q: &Query,
+        upcase: &(dyn Fn(&[u16]) -> Vec<u16> + Sync),
+        write_chunk: &mut dyn FnMut(&[u8]),
+    ) -> (usize, usize) {
+        let nthreads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let work = |chunk: &[(usize, usize)]| -> (Vec<u8>, usize) {
+            let mut dir_cache = new_dir_cache();
+            let mut scratch: Vec<u16> = Vec::with_capacity(64);
+            let mut buf: Vec<u8> = Vec::with_capacity(chunk.len() * 48);
+            let mut canon: Vec<u8> = Vec::with_capacity(256);
+            let mut dropped = 0usize;
+            for &(slot, link_idx) in chunk {
+                let target: &mut Vec<u8> = if q.present_mode.is_some() {
+                    canon.clear();
+                    &mut canon
+                } else {
+                    &mut buf
+                };
+                if self.path_into_buf(slot, link_idx, &mut dir_cache, &mut scratch, target).is_some() {
+                    if let Some(mode) = q.present_mode {
+                        let canon_str = String::from_utf8_lossy(&canon);
+                        present_hit_into(
+                            mode,
+                            q.volume.as_deref().unwrap_or(""),
+                            &q.roots,
+                            &canon_str,
+                            &mut buf,
+                        );
+                    }
+                    buf.push(0);
+                } else {
+                    dropped += 1;
+                }
+            }
+            (buf, dropped)
+        };
+        if nthreads <= 1 || matched.len() < 200_000 {
+            let (buf, drops) = work(matched);
+            write_chunk(&buf);
+            return (drops, buf.len());
+        }
+        // Fine-grained ordered pipelining: each worker owns a contiguous
+        // span (directory-memo locality) split into sub-chunks, streams
+        // them as completed, and the coordinator re-emits in global scan
+        // order. Sub-chunk granularity ~4 per worker keeps the pipeline
+        // busy without drowning it in tiny writes.
+        const SUBS_PER_WORKER: usize = 4;
+        let nchunks = nthreads * SUBS_PER_WORKER;
+        let chunk_len = matched.len().div_ceil(nchunks);
+        let chunks: Vec<&[(usize, usize)]> = matched.chunks(chunk_len).collect();
+        let (tx, rx) = std::sync::mpsc::channel::<(usize, Vec<u8>, usize)>();
+        std::thread::scope(|s| {
+            // Contiguous assignment: worker w handles the w-th group of
+            // SUBS_PER_WORKER chunks, preserving memo locality.
+            for w in 0..nthreads {
+                let start_idx = w * SUBS_PER_WORKER;
+                if start_idx >= chunks.len() {
+                    break;
+                }
+                let end_idx = (start_idx + SUBS_PER_WORKER).min(chunks.len());
+                let group: Vec<&[(usize, usize)]> = chunks[start_idx..end_idx].to_vec();
+                let txw = tx.clone();
+                let wref = &work;
+                s.spawn(move || {
+                    for (offset, chunk) in group.into_iter().enumerate() {
+                        let (buf, drops) = wref(chunk);
+                        let _ = txw.send((start_idx + offset, buf, drops));
+                    }
+                });
+            }
+            drop(tx);
+            let mut pending: std::collections::BTreeMap<usize, (Vec<u8>, usize)> =
+                std::collections::BTreeMap::new();
+            let mut next = 0usize;
+            let mut drops_total = 0usize;
+            let mut bytes_total = 0usize;
+            while let Ok((idx, buf, drops)) = rx.recv() {
+                pending.insert(idx, (buf, drops));
+                while let Some((buf, drops)) = pending.remove(&next) {
+                    write_chunk(&buf);
+                    bytes_total += buf.len();
+                    drops_total += drops;
+                    next += 1;
+                }
+            }
+            (drops_total, bytes_total)
+        })
+    }
+
     /// Blob-returning sibling of `find_with_predicates`: identical routing,
     /// filtering, and ordering, but hits materialize directly in wire format.
     pub fn find_with_predicates_blob(
@@ -1227,7 +1443,7 @@ impl Index {
     ) -> Result<(Vec<u8>, usize), String> {
         let mut blob = Vec::new();
         let (_, total) =
-            self.find_with_predicates_impl(globs, iglobs, predicates, q, upcase, ascii_fastpath, limit, Some(&mut blob))?;
+            self.find_with_predicates_impl(globs, iglobs, predicates, q, upcase, ascii_fastpath, limit, Some(&mut blob), None)?;
         Ok((blob, total))
     }
 
@@ -1250,7 +1466,40 @@ impl Index {
             ascii_fastpath,
             limit,
             None,
+            None,
         )
+    }
+
+    /// Streaming blob sibling: identical wire bytes as the blob variant,
+    /// but hits are emitted through the sink in scan order as parallel
+    /// materialization completes each chunk, so the daemon can start
+    /// transmitting before the engine finishes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_with_predicates_streaming(
+        &self,
+        globs: &[String],
+        iglobs: &[String],
+        predicates: &FindPredicates,
+        q: &Query,
+        upcase: &(dyn Fn(&[u16]) -> Vec<u16> + Sync),
+        ascii_fastpath: bool,
+        limit: usize,
+        sink: &mut dyn FnMut(&[u8]),
+    ) -> Result<usize, String> {
+        let mut blob = Vec::new();
+        let (_, total) = self.find_with_predicates_impl(
+            globs,
+            iglobs,
+            predicates,
+            q,
+            upcase,
+            ascii_fastpath,
+            limit,
+            Some(&mut blob),
+            Some(sink),
+        )?;
+        debug_assert!(blob.is_empty());
+        Ok(total)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1264,6 +1513,7 @@ impl Index {
         ascii_fastpath: bool,
         limit: usize,
         blob_out: Option<&mut Vec<u8>>,
+        stream_sink: Option<&mut dyn FnMut(&[u8])>,
     ) -> Result<(Vec<Hit>, usize), String> {
         if globs.is_empty() && iglobs.is_empty() && predicates.is_empty() && q.roots.is_empty() {
             return Err(
@@ -1459,7 +1709,14 @@ impl Index {
                 root_slots,
                 pre_path_filter,
             );
-            self.materialize_blob(&matched, &effective_q, upcase, &mut total, buf);
+            if let Some(sink) = stream_sink {
+                let (drops, _bytes) =
+                    self.materialize_blob_streaming(&matched, &effective_q, upcase, sink);
+                total = total.saturating_sub(drops);
+                let _ = buf;
+            } else {
+                self.materialize_blob(&matched, &effective_q, upcase, &mut total, buf);
+            }
             return Ok((Vec::new(), total));
         }
         Ok(self.find_fast_with_path_filter(

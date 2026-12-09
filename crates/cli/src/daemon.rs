@@ -297,7 +297,15 @@ fn serve_conn(stream: TcpStream, shared: Arc<Shared>) -> Result<()> {
     let mut writer = stream;
     let mut line = String::new();
     while reader.read_line(&mut line)? > 0 {
-        let resp = handle_request(&line, &shared);
+        let wants_stream = serde_json::from_str::<serde_json::Value>(&line)
+            .ok()
+            .and_then(|v| v.get("stream").and_then(|s| s.as_bool()))
+            .unwrap_or(false);
+        let resp = if wants_stream {
+            handle_request(&line, &shared, Some(&mut writer))
+        } else {
+            handle_request(&line, &shared, None)
+        };
         line.clear();
         let wt = std::time::Instant::now();
         writer.write_all(&resp)?;
@@ -309,7 +317,11 @@ fn serve_conn(stream: TcpStream, shared: Arc<Shared>) -> Result<()> {
     Ok(())
 }
 
-fn handle_request(line: &str, shared: &Arc<Shared>) -> Vec<u8> {
+fn handle_request(
+    line: &str,
+    shared: &Arc<Shared>,
+    stream_writer: Option<&mut TcpStream>,
+) -> Vec<u8> {
     fn framed(resp: String) -> Vec<u8> {
         let mut out = resp.into_bytes();
         out.push(b'\n');
@@ -500,15 +512,91 @@ fn handle_request(line: &str, shared: &Arc<Shared>) -> Vec<u8> {
                 .get("rg_filters")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let present_mode = match req.get("present").and_then(|v| v.as_str()) {
+                Some("rg") => Some(anything_core::query::PresentMode::Rg),
+                Some("find") => Some(anything_core::query::PresentMode::Find),
+                _ => None,
+            };
             let q = Query {
                 roots,
                 files: true,
                 dirs: true,
                 rg_filters,
                 volume: Some(shared.volume.clone()),
+                present_mode,
                 ..Default::default()
             };
             let t0 = std::time::Instant::now();
+            if let Some(writer) = stream_writer {
+                let usn = *shared.usn.read().unwrap();
+                let health = *shared.health.read().unwrap();
+                let meta = serde_json::json!({
+                    "ok": true,
+                    "stream": 1,
+                    "watermark": { "journal_id": shared.journal_id, "usn": usn },
+                    "health": health,
+                })
+                .to_string();
+                if writer.write_all(meta.as_bytes()).is_err()
+                    || writer.write_all(b"\n").is_err()
+                {
+                    return Vec::new();
+                }
+                let mut write_failed = false;
+                let mut hits_bytes = 0usize;
+                let result = {
+                    let mut sink = |chunk: &[u8]| {
+                        if write_failed {
+                            return;
+                        }
+                        if chunk.is_empty() {
+                            return;
+                        }
+                        let len = (chunk.len() as u32).to_le_bytes();
+                        if writer.write_all(&len).is_err()
+                            || writer.write_all(chunk).is_err()
+                        {
+                            write_failed = true;
+                            return;
+                        }
+                        hits_bytes += chunk.len();
+                    };
+                    ix.find_with_predicates_streaming(
+                        &globs,
+                        &iglobs,
+                        &predicates,
+                        &q,
+                        &upcase,
+                        shared.ascii_fastpath,
+                        limit,
+                        &mut sink,
+                    )
+                };
+                let total = match result {
+                    Ok(total) => total,
+                    Err(_) => 0,
+                };
+                if write_failed {
+                    return Vec::new();
+                }
+                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let trailer = serde_json::json!({
+                    "total_matches": total,
+                    "hits_bytes": hits_bytes,
+                    "query_ms": elapsed_ms,
+                })
+                .to_string();
+                let mut tail = Vec::with_capacity(4 + trailer.len() + 1);
+                tail.extend_from_slice(&0u32.to_le_bytes());
+                tail.extend_from_slice(trailer.as_bytes());
+                tail.push(b'\n');
+                if std::env::var_os("ANYTHING_PHASE_TIMING").is_some()
+                    && hits_bytes > 1_000_000
+                {
+                    eprintln!("daemon: stream engine+write={elapsed_ms:.1}ms bytes={hits_bytes}");
+                }
+                return tail;
+            }
             let (blob, total) = match ix.find_with_predicates_blob(
                 &globs,
                 &iglobs,
@@ -933,6 +1021,8 @@ pub fn query_daemon_scoped_streaming(
     on_hit: &mut dyn FnMut(&[u8]),
 ) -> std::result::Result<serde_json::Value, &'static str> {
     let mut req = find_request_with_roots(globs, iglobs, find_args, roots, limit, rg_filters);
+    req["present"] = serde_json::json!(if rg_filters { "rg" } else { "find" });
+    req["stream"] = serde_json::json!(true);
     let sf = state_file(volspec).map_err(|_| "state_path")?;
     let state: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(sf).map_err(|_| "state_read")?)
@@ -964,12 +1054,52 @@ pub fn query_daemon_scoped_streaming(
     let mut line = String::new();
     reader.read_line(&mut line).map_err(|_| "read")?;
     let meta: serde_json::Value = serde_json::from_str(&line).map_err(|_| "response_parse")?;
+    let mut meta = meta;
+    let streaming = meta.get("stream").is_some();
+    use std::io::Read as _;
+    if streaming {
+        let mut carry: Vec<u8> = Vec::new();
+        loop {
+            let mut len_buf = [0u8; 4];
+            reader.read_exact(&mut len_buf).map_err(|_| "read")?;
+            let len = u32::from_le_bytes(len_buf) as usize;
+            if len == 0 {
+                break;
+            }
+            let mut taken = reader.by_ref().take(len as u64);
+            let mut buf = Vec::with_capacity(len);
+            let got = taken.read_to_end(&mut buf).map_err(|_| "read")?;
+            if got != len {
+                return Err("read");
+            }
+            carry.extend_from_slice(&buf);
+            let mut start = 0usize;
+            for (i, b) in carry.iter().enumerate() {
+                if *b == 0 {
+                    if i > start {
+                        on_hit(&carry[start..i]);
+                    }
+                    start = i + 1;
+                }
+            }
+            carry.drain(..start);
+        }
+        let mut trailer = String::new();
+        reader.read_line(&mut trailer).map_err(|_| "read")?;
+        if let Ok(trailer_json) = serde_json::from_str::<serde_json::Value>(&trailer) {
+            if let (Some(dst), Some(src)) = (meta.as_object_mut(), trailer_json.as_object()) {
+                for (k, v) in src {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        return Ok(meta);
+    }
     let hits_bytes = meta
         .get("hits_bytes")
         .and_then(|h| h.as_u64())
         .unwrap_or(0) as usize;
     if hits_bytes > 0 {
-        use std::io::Read as _;
         let mut carry: Vec<u8> = Vec::new();
         let mut chunk = vec![0u8; 1 << 20];
         let mut remaining = hits_bytes;
@@ -1070,7 +1200,7 @@ mod tests {
     fn request(shared: &Arc<Shared>, value: serde_json::Value) -> serde_json::Value {
         let mut value = value;
         value["token"] = serde_json::json!("t");
-        let raw = handle_request(&value.to_string(), shared);
+        let raw = handle_request(&value.to_string(), shared, None);
         let newline = raw
             .iter()
             .position(|b| *b == b'\n')
