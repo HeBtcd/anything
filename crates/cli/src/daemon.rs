@@ -555,16 +555,13 @@ fn handle_request(
                             return;
                         }
                         let len = (chunk.len() as u32).to_le_bytes();
-                        let tw = if phase {
-                            Some(std::time::Instant::now())
-                        } else {
-                            None
-                        };
+                        // Unconditional: a handful of Instant reads per query
+                        // is noise, and gating this on the phase env meant
+                        // production telemetry always reported zero blocking.
+                        let tw = std::time::Instant::now();
                         let failed = writer.write_all(&len).is_err()
                             || writer.write_all(chunk).is_err();
-                        if let Some(tw) = tw {
-                            write_ns += tw.elapsed().as_nanos();
-                        }
+                        write_ns += tw.elapsed().as_nanos();
                         if failed {
                             write_failed = true;
                             return;

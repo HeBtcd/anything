@@ -487,20 +487,35 @@ fn rg_component_passes(
     true
 }
 
-#[allow(clippy::too_many_arguments)]
+thread_local! {
+    // Per-thread visibility memo: the previous shared Mutex serialized every
+    // parallel scan thread's chain walk on one lock. Scoped scan workers are
+    // spawned fresh per query so their thread-locals start empty; the caller
+    // thread (single-threaded scans) is cleared at query start, keeping the
+    // memo correct across index mutations.
+    static RG_DIR_CACHE: std::cell::RefCell<
+        std::collections::HashMap<u32, bool, FxBuildHasher>,
+    > = std::cell::RefCell::new(std::collections::HashMap::with_hasher(
+        FxBuildHasher::default(),
+    ));
+}
+
+fn rg_dir_cache_clear() {
+    RG_DIR_CACHE.with(|c| c.borrow_mut().clear());
+}
+
 fn rg_dir_visible_slot(
     ix: &Index,
     dir_slot: usize,
     root_slots: &[usize],
     compiled: Option<&CompiledGlobs>,
     rg_ignore_files: Option<&RgIgnoreFiles>,
-    cache: &std::sync::Mutex<std::collections::HashMap<u32, bool>>,
     depth: usize,
 ) -> bool {
     if root_slots.contains(&dir_slot) {
         return true;
     }
-    if let Some(&cached) = cache.lock().unwrap().get(&(dir_slot as u32)) {
+    if let Some(cached) = RG_DIR_CACHE.with(|c| c.borrow().get(&(dir_slot as u32)).copied()) {
         return cached;
     }
     let visible = (|| {
@@ -523,7 +538,6 @@ fn rg_dir_visible_slot(
                 root_slots,
                 compiled,
                 rg_ignore_files,
-                cache,
                 depth + 1,
             )
         };
@@ -537,7 +551,7 @@ fn rg_dir_visible_slot(
         let basename = comp.rsplit('\\').next().unwrap_or(comp);
         rg_component_passes(compiled, rg_ignore_files, comp, basename)
     })();
-    cache.lock().unwrap().insert(dir_slot as u32, visible);
+    RG_DIR_CACHE.with(|c| c.borrow_mut().insert(dir_slot as u32, visible));
     visible
 }
 
@@ -1643,8 +1657,7 @@ impl Index {
         let needs_string_filter =
             needs_glob_filter || needs_find_filter || q.rg_filters || q.path_prefix.is_some();
         let rg_pre_active = needs_glob_filter || q.rg_filters;
-        let rg_dir_cache: std::sync::Mutex<std::collections::HashMap<u32, bool>> =
-            std::sync::Mutex::new(std::collections::HashMap::new());
+        rg_dir_cache_clear();
         let pre_path_filter = |slot: usize, link_idx: usize| -> bool {
             let Some(link) = self.link_of(slot, link_idx) else {
                 return false;
@@ -1655,7 +1668,6 @@ impl Index {
                 &root_slots_vec,
                 compiled.as_ref(),
                 rg_ignore_files.as_ref(),
-                &rg_dir_cache,
                 0,
             )
         };
