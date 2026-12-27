@@ -1,3 +1,9 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/hero-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/hero-light.svg">
+  <img alt="anything" src="assets/hero-dark.svg" width="100%">
+</picture>
+
 # anything
 
 [English](README.md) / [简体中文](README.zh-CN.md)
