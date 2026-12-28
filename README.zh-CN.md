@@ -8,12 +8,12 @@
 
 [English](README.md) / [简体中文](README.zh-CN.md)
 
-Rust Windows NTFS MFT 索引器、USN 日志常驻进程、CLI 与 stdio JSON-RPC 2.0 MCP Server。
+Rust Windows NTFS MFT 索引器、USN 日志常驻进程、CLI。
 
 * [`daemon.rs`](crates/cli/src/daemon.rs)：启动经 [`ntfs-parse`](crates/ntfs-parse/) 与 [`ntfs-io`](crates/ntfs-io/) 扫描 MFT 并持续跟踪 USN 日志（仅文件名与元数据）
 * [`anything`](crates/cli/src/main.rs)：`find`（元数据过滤）、`rg --files`（glob 匹配）、`await`（路径等待）
 * `checkpoint`：`journal_id` 与 `usn` 水位；`since`：卷增量查询，返回 `health`、`skipped`、`truncated`
-* [`anything-mcp`](crates/mcp/src/main.rs)：经 stdio JSON-RPC 2.0 暴露上述 5 个工具；[`install.rs`](crates/cli/src/install.rs) 注册提权登录任务
+* [`anything install`](crates/cli/src/install.rs) 注册可选的提权登录任务。
 
 ## 快速开始
 
@@ -34,4 +34,4 @@ anything await -g "target/release/*.exe" --timeout 30
 anything since $cp.watermark.usn --vol C
 ```
 
-`cargo test --locked -p anything-core -p anything-ntfs-parse -p anything-mcp --lib` · [`crates/core/tests/`](crates/core/tests/) · [`live_volume.rs`](crates/ntfs-io/tests/live_volume.rs) · [`oracle-diff.rs`](crates/oracle/src/bin/oracle-diff.rs) · [`benchmark.py`](scripts/benchmark.py) · [`bench.py`](bench/bench.py) · [MIT](LICENSE)
+`cargo test --locked -p anything-core -p anything-ntfs-parse --lib` · [`crates/core/tests/`](crates/core/tests/) · [`live_volume.rs`](crates/ntfs-io/tests/live_volume.rs) · [`oracle-diff.rs`](crates/oracle/src/bin/oracle-diff.rs) · [`benchmark.py`](scripts/benchmark.py) · [`bench.py`](bench/bench.py) · [MIT](LICENSE)

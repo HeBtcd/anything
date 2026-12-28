@@ -8,12 +8,12 @@
 
 [English](README.md) / [简体中文](README.zh-CN.md)
 
-Rust Windows NTFS MFT indexer, USN journal daemon, CLI, and stdio JSON-RPC 2.0 MCP server.
+Rust Windows NTFS MFT indexer, USN journal daemon, and CLI.
 
 * [`daemon.rs`](crates/cli/src/daemon.rs): startup MFT scan via [`ntfs-parse`](crates/ntfs-parse/) and [`ntfs-io`](crates/ntfs-io/) followed by USN journal tailing (filenames/metadata only)
 * [`anything`](crates/cli/src/main.rs): `find` (metadata predicates), `rg --files` (globs), and `await` (path polling)
 * `checkpoint`: `journal_id` and `usn` watermark; `since`: volume delta query reporting `health`, `skipped`, `truncated`
-* [`anything-mcp`](crates/mcp/src/main.rs): stdio JSON-RPC 2.0 server exposing all 5 tools; optional elevated logon task in [`install.rs`](crates/cli/src/install.rs)
+* [`anything install`](crates/cli/src/install.rs) registers an optional elevated logon task.
 
 ## Getting Started
 
@@ -34,4 +34,4 @@ anything await -g "target/release/*.exe" --timeout 30
 anything since $cp.watermark.usn --vol C
 ```
 
-`cargo test --locked -p anything-core -p anything-ntfs-parse -p anything-mcp --lib` · [`crates/core/tests/`](crates/core/tests/) · [`live_volume.rs`](crates/ntfs-io/tests/live_volume.rs) · [`oracle-diff.rs`](crates/oracle/src/bin/oracle-diff.rs) · [`benchmark.py`](scripts/benchmark.py) · [`bench.py`](bench/bench.py) · [MIT](LICENSE)
+`cargo test --locked -p anything-core -p anything-ntfs-parse --lib` · [`crates/core/tests/`](crates/core/tests/) · [`live_volume.rs`](crates/ntfs-io/tests/live_volume.rs) · [`oracle-diff.rs`](crates/oracle/src/bin/oracle-diff.rs) · [`benchmark.py`](scripts/benchmark.py) · [`bench.py`](bench/bench.py) · [MIT](LICENSE)

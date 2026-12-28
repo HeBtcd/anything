@@ -113,16 +113,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "anything-mcp"
-version = "0.1.0"
-dependencies = [
- "anything-core",
- "serde",
- "serde_json",
- "windows-sys 0.59.0",
-]
-
-[[package]]
 name = "anything-ntfs-io"
 version = "0.1.0"
 dependencies = [
