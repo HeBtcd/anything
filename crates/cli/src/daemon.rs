@@ -4,20 +4,42 @@ use anything_core::find::{
 };
 use anything_core::index::Index;
 use anything_core::query::{Query, SearchRoot};
+use anything_ntfs_io::{UsnJournal, UsnJournalData, Volume};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 pub struct Shared {
-    pub index: RwLock<Index>,
-    pub upcase: anything_ntfs_parse::UpCaseTable,
-    pub usn: RwLock<i64>,
-    pub journal_id: u64,
-    pub health: RwLock<&'static str>,
-    pub skipped: RwLock<u64>,
-    pub token: String,
-    pub ascii_fastpath: bool,
-    pub volume: String,
+    state: RwLock<Snapshot>,
+    metadata_gate: RwLock<()>,
+    token: String,
+    volume: String,
+}
+
+struct Snapshot {
+    index: Index,
+    upcase: anything_ntfs_parse::UpCaseTable,
+    ascii_fastpath: bool,
+    usn: i64,
+    journal_id: u64,
+    health: &'static str,
+    skipped: u64,
+    lag_bytes: i64,
+    metrics: Metrics,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Metrics {
+    wraps: u64,
+    rebuilds: u64,
+    rebuild_errors: u64,
+    last_rebuild_ms: Option<u64>,
+}
+
+fn unavailable(health: &str) -> String {
+    serde_json::json!({"ok": false, "health": health, "error": {"code": "index_unavailable"}})
+        .to_string()
 }
 
 #[derive(Clone, Debug, Default)]
@@ -125,63 +147,85 @@ fn gen_token() -> String {
     out
 }
 
+enum Drain {
+    Current,
+    Wrapped,
+}
+
+fn cursor_expired(journal: &UsnJournalData, id: u64, from: i64) -> bool {
+    id != journal.usn_journal_id
+        || from < journal.first_usn.max(journal.lowest_valid_usn)
+        || from > journal.next_usn
+}
+
 fn drain_journal(
-    vol: &anything_ntfs_io::Volume,
-    shared: &Arc<Shared>,
-    from_usn: i64,
-) -> Result<i64> {
-    let journal = anything_ntfs_io::UsnJournal::query(vol)?;
-    if journal.next_usn <= from_usn {
-        return Ok(from_usn);
-    }
-    let opts =
-        anything_ntfs_io::ReadUsnOptions::immediate(from_usn, 0xFFFF_FFFF, journal.usn_journal_id);
-    let mut max_usn = from_usn;
-    let batches = match anything_ntfs_io::UsnJournal::read_batches_with_options(vol, opts) {
-        Ok(b) => b,
-        Err(e) => {
-            if is_journal_wrap(&e) {
-                *shared.health.write().unwrap() = "journal_wrapped";
-            }
-            return Err(e.into());
-        }
+    vol: &Volume,
+    state: &RwLock<Snapshot>,
+    volume: &str,
+    metadata_gate: &RwLock<()>,
+) -> Result<Drain> {
+    use std::os::windows::fs::MetadataExt;
+    let journal = UsnJournal::query(vol)?;
+    let (from, id) = {
+        let s = state.read().unwrap();
+        (s.usn, s.journal_id)
     };
-    let mut ix = shared.index.write().unwrap();
-    let mut hydrate: Vec<u64> = Vec::new();
-    for batch in batches {
-        let batch = match batch {
-            Ok(b) => b,
-            Err(e) => {
-                if is_journal_wrap(&e) {
-                    *shared.health.write().unwrap() = "journal_wrapped";
-                }
-                return Err(e.into());
-            }
-        };
-        for rec in batch.records() {
-            let (_a, s, m, h) = anything_core::tail::apply_batch(&mut ix, rec);
-            hydrate.extend(h);
-            if s > 0 {
-                *shared.skipped.write().unwrap() += s as u64;
-            }
-            if m > max_usn {
-                max_usn = m;
-            }
+    let lag = journal.next_usn.saturating_sub(from).max(0);
+    state.write().unwrap().lag_bytes = lag;
+    if cursor_expired(&journal, id, from) {
+        return Ok(Drain::Wrapped);
+    }
+    if from == journal.next_usn {
+        return Ok(Drain::Current);
+    }
+
+    let opts = anything_ntfs_io::ReadUsnOptions::immediate(from, u32::MAX, id);
+    let mut pending = Vec::new();
+    let mut next = from;
+    for batch in UsnJournal::read_batches_with_options(vol, opts)? {
+        let batch = batch?;
+        let cursor = batch.continuation_usn();
+        anyhow::ensure!(cursor > next, "journal stopped before its sampled end");
+        next = cursor;
+        pending.push(batch);
+        if next >= journal.next_usn {
+            break;
         }
     }
+    let _gate = metadata_gate.write().unwrap();
+    let mut s = state.write().unwrap();
+    let mut hydrate = Vec::new();
+    for batch in pending {
+        for rec in batch.records() {
+            let (_, skipped, _, ids) = anything_core::tail::apply_batch(&mut s.index, rec);
+            s.skipped += skipped as u64;
+            hydrate.extend(ids);
+        }
+    }
+    s.usn = next;
+    drop(s);
     hydrate.sort_unstable();
     hydrate.dedup();
-    for frn in hydrate {
-        let Some(slot) = ix.lookup_frn(frn) else {
-            continue;
-        };
-        let Some(path) = ix.path_of(slot, 0) else {
-            continue;
-        };
-        let host = format!("\\\\?\\{}:{}", shared.volume, path);
-        use std::os::windows::fs::MetadataExt;
-        if let Ok(md) = std::fs::symlink_metadata(&host) {
-            ix.hydrate_metadata(
+    for chunk in hydrate.chunks(1024) {
+        let s = state.read().unwrap();
+        let paths: Vec<_> = chunk
+            .iter()
+            .filter_map(|&frn| {
+                let slot = s.index.lookup_frn(frn)?;
+                Some((frn, s.index.path_of(slot, 0)?))
+            })
+            .collect();
+        drop(s);
+        let updates: Vec<_> = paths
+            .into_iter()
+            .filter_map(|(frn, path)| {
+                let host = format!("\\\\?\\{}:{}", volume, path);
+                Some((frn, std::fs::symlink_metadata(host).ok()?))
+            })
+            .collect();
+        let mut s = state.write().unwrap();
+        for (frn, md) in updates {
+            s.index.hydrate_metadata(
                 frn,
                 md.file_size(),
                 md.creation_time() as i64,
@@ -190,9 +234,84 @@ fn drain_journal(
             );
         }
     }
-    drop(ix);
-    *shared.usn.write().unwrap() = max_usn;
-    Ok(max_usn)
+    Ok(Drain::Current)
+}
+
+fn catch_up(
+    vol: &Volume,
+    state: &RwLock<Snapshot>,
+    volume: &str,
+    gate: &RwLock<()>,
+) -> Result<Drain> {
+    match drain_journal(vol, state, volume, gate) {
+        Err(e) if e.downcast_ref().is_some_and(is_journal_wrap) => Ok(Drain::Wrapped),
+        result => result,
+    }
+}
+
+fn scan_volume(vol: &Volume, volume: &str) -> Result<Snapshot> {
+    let guid = anything_ntfs_io::volume_guid(volume)?;
+    let scan = anything_core::scan::scan_volume(vol, *guid.as_bytes())?;
+    let test: Vec<u16> = (b'a'..=b'z').map(u16::from).collect();
+    let folded = scan.upcase.upcase_units(&test);
+    Ok(Snapshot {
+        index: scan.index,
+        upcase: scan.upcase,
+        ascii_fastpath: folded.iter().zip(b'A'..=b'Z').all(|(f, c)| *f == c as u16),
+        usn: scan.outcome.watermark.usn,
+        journal_id: scan.outcome.watermark.journal_id,
+        health: "resyncing",
+        skipped: 0,
+        lag_bytes: 0,
+        metrics: Metrics::default(),
+    })
+}
+
+fn rebuild(vol: &Volume, shared: &Shared) {
+    let start = Instant::now();
+    let mut delay = Duration::from_millis(250);
+    loop {
+        let result = scan_volume(vol, &shared.volume).and_then(|fresh| {
+            let candidate = RwLock::new(fresh);
+            let outcome = catch_up(vol, &candidate, &shared.volume, &RwLock::new(()))?;
+            Ok((outcome, candidate.into_inner().unwrap()))
+        });
+        match result {
+            Ok((Drain::Current, mut fresh)) => {
+                let mut old = shared.state.write().unwrap();
+                fresh.metrics = old.metrics;
+                fresh.metrics.rebuilds += 1;
+                fresh.metrics.last_rebuild_ms = Some(start.elapsed().as_millis() as u64);
+                fresh.health = "ready";
+                std::mem::swap(&mut *old, &mut fresh);
+                return;
+            }
+            Ok((Drain::Wrapped, _)) => shared.state.write().unwrap().metrics.wraps += 1,
+            Err(e) => {
+                shared.state.write().unwrap().metrics.rebuild_errors += 1;
+                eprintln!("rebuild failed: {e:#}");
+            }
+        }
+        std::thread::sleep(delay);
+        delay = (delay * 2).min(Duration::from_secs(5));
+    }
+}
+
+fn refresh(vol: &Volume, shared: &Shared) {
+    match catch_up(vol, &shared.state, &shared.volume, &shared.metadata_gate) {
+        Ok(Drain::Current) => shared.state.write().unwrap().health = "ready",
+        Ok(Drain::Wrapped) => {
+            let mut s = shared.state.write().unwrap();
+            s.metrics.wraps += 1;
+            s.health = "resyncing";
+            drop(s);
+            rebuild(vol, shared);
+        }
+        Err(e) => {
+            shared.state.write().unwrap().health = "stale";
+            eprintln!("journal read failed: {e:#}");
+        }
+    }
 }
 
 fn write_scanning_state(volspec: &str) {
@@ -210,56 +329,24 @@ fn write_scanning_state(volspec: &str) {
 pub fn run(volspec: &str) -> Result<()> {
     write_scanning_state(volspec);
     let vol = anything_ntfs_io::Volume::open(volspec)?;
-    let guid = anything_ntfs_io::volume_guid(volspec)?;
-    let scan = anything_core::scan::scan_volume(&vol, *guid.as_bytes())?;
-    let scan_usn = scan.outcome.watermark.usn;
-
-    let test: Vec<u16> = (b'a'..=b'z').map(|c| c as u16).collect();
-    let folded = scan.upcase.upcase_units(&test);
-    let ascii_fastpath = folded.iter().zip(b'A'..=b'Z').all(|(f, c)| *f == c as u16);
-
     let token = gen_token();
-    let journal = anything_ntfs_io::UsnJournal::query(&vol)?;
     let shared = Arc::new(Shared {
-        index: RwLock::new(scan.index),
-        upcase: scan.upcase,
-        usn: RwLock::new(scan_usn),
-        journal_id: journal.usn_journal_id,
-        health: RwLock::new("resyncing"),
-        skipped: RwLock::new(0),
+        state: RwLock::new(scan_volume(&vol, volspec)?),
+        metadata_gate: RwLock::new(()),
         token: token.clone(),
-        ascii_fastpath,
         volume: volspec.trim_end_matches(':').to_uppercase(),
     });
-
-    drain_journal(&vol, &shared, scan_usn)?;
-    *shared.health.write().unwrap() = "ready";
-
     {
         let shared = Arc::clone(&shared);
-        let vol_path = volspec.to_string();
-        std::thread::spawn(move || {
-            let vol = match anything_ntfs_io::Volume::open(&vol_path) {
-                Ok(v) => v,
+        std::thread::spawn(move || loop {
+            match Volume::open(&shared.volume) {
+                Ok(vol) => loop {
+                    refresh(&vol, &shared);
+                    std::thread::sleep(Duration::from_millis(150));
+                },
                 Err(_) => {
-                    *shared.health.write().unwrap() = "stale";
-                    return;
-                }
-            };
-            loop {
-                std::thread::sleep(std::time::Duration::from_millis(150));
-                let from = *shared.usn.read().unwrap();
-                match drain_journal(&vol, &shared, from) {
-                    Ok(_) => {
-                        if *shared.health.read().unwrap() == "stale" {
-                            *shared.health.write().unwrap() = "ready";
-                        }
-                    }
-                    Err(_) => {
-                        if *shared.health.read().unwrap() == "ready" {
-                            *shared.health.write().unwrap() = "stale";
-                        }
-                    }
+                    shared.state.write().unwrap().health = "stale";
+                    std::thread::sleep(Duration::from_secs(1));
                 }
             }
         });
@@ -506,8 +593,15 @@ fn handle_request(
                 (Vec::new(), Vec::new())
             };
             let limit = req.get("limit").and_then(|l| l.as_u64()).unwrap_or(100) as usize;
-            let ix = shared.index.read().unwrap();
-            let upcase = |u: &[u16]| shared.upcase.upcase_units(u);
+            let gate = (find_args.size.is_some() || find_args.mtime.is_some())
+                .then(|| shared.metadata_gate.read().unwrap());
+            let snapshot = shared.state.read().unwrap();
+            drop(gate);
+            if snapshot.health != "ready" {
+                return framed(unavailable(snapshot.health));
+            }
+            let ix = &snapshot.index;
+            let upcase = |u: &[u16]| snapshot.upcase.upcase_units(u);
             let rg_filters = req
                 .get("rg_filters")
                 .and_then(|v| v.as_bool())
@@ -528,12 +622,12 @@ fn handle_request(
             };
             let t0 = std::time::Instant::now();
             if let Some(writer) = stream_writer {
-                let usn = *shared.usn.read().unwrap();
-                let health = *shared.health.read().unwrap();
+                let usn = snapshot.usn;
+                let health = snapshot.health;
                 let meta = serde_json::json!({
                     "ok": true,
                     "stream": 1,
-                    "watermark": { "journal_id": shared.journal_id, "usn": usn },
+                    "watermark": { "journal_id": snapshot.journal_id, "usn": usn },
                     "health": health,
                 })
                 .to_string();
@@ -602,7 +696,7 @@ fn handle_request(
                         &predicates,
                         &q,
                         &upcase,
-                        shared.ascii_fastpath,
+                        snapshot.ascii_fastpath,
                         limit,
                         &mut sink,
                     )
@@ -661,7 +755,7 @@ fn handle_request(
                 &predicates,
                 &q,
                 &upcase,
-                shared.ascii_fastpath,
+                snapshot.ascii_fastpath,
                 limit,
             ) {
                 Ok(result) => result,
@@ -678,8 +772,8 @@ fn handle_request(
                 }
             };
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            let usn = *shared.usn.read().unwrap();
-            let health = *shared.health.read().unwrap();
+            let usn = snapshot.usn;
+            let health = snapshot.health;
             // Hits travel as a NUL-delimited binary block after the metadata
             // line, never inside the JSON tree. NUL cannot appear in an NTFS
             // name, so the framing needs no escaping and neither side pays
@@ -690,7 +784,7 @@ fn handle_request(
                 "ok": true,
                 "total_matches": total,
                 "hits_bytes": blob.len(),
-                "watermark": { "journal_id": shared.journal_id, "usn": usn },
+                "watermark": { "journal_id": snapshot.journal_id, "usn": usn },
                 "health": health,
                 "query_ms": elapsed_ms,
             })
@@ -703,18 +797,27 @@ fn handle_request(
             return out;
         }
         Some("checkpoint") => {
-            let usn = *shared.usn.read().unwrap();
-            let body = serde_json::json!({
-                "ok": true,
-                "watermark": { "journal_id": shared.journal_id, "usn": usn },
-                "health": *shared.health.read().unwrap(),
-                "skipped": *shared.skipped.read().unwrap(),
-            })
-            .to_string();
+            let snapshot = shared.state.read().unwrap();
+            let mut body = serde_json::json!({
+                "ok": snapshot.health == "ready",
+                "watermark": { "journal_id": snapshot.journal_id, "usn": snapshot.usn },
+                "health": snapshot.health,
+                "skipped": snapshot.skipped,
+                "last_poll_lag_bytes": snapshot.lag_bytes,
+                "wraps": snapshot.metrics.wraps,
+                "rebuilds": snapshot.metrics.rebuilds,
+                "rebuild_errors": snapshot.metrics.rebuild_errors,
+                "last_rebuild_ms": snapshot.metrics.last_rebuild_ms,
+            });
+            if snapshot.health != "ready" {
+                body["error"] = serde_json::json!({"code": "index_unavailable"});
+            }
+            let body = body.to_string();
             framed(body)
         }
         Some("stats") => {
-            let ix = shared.index.read().unwrap();
+            let snapshot = shared.state.read().unwrap();
+            let ix = &snapshot.index;
             let breakdown = ix.memory_breakdown();
             let mut map = serde_json::Map::new();
             let mut total = 0usize;
@@ -782,12 +885,22 @@ fn handle_since(req: &serde_json::Value, shared: &Arc<Shared>) -> String {
             serde_json::json!({"op": "since", "arg": "usn", "expected": "integer"}),
         );
     };
-    let volspec = req.get("vol").and_then(|v| v.as_str()).unwrap_or("C");
-    let vol = match anything_ntfs_io::Volume::open(volspec) {
+;
+    let snapshot = shared.state.read().unwrap();
+    if snapshot.health != "ready" {
+        return unavailable(snapshot.health);
+    }
+    let jid = snapshot.journal_id;
+    let health = snapshot.health;
+    let vol = match Volume::open(&shared.volume) {
         Ok(v) => v,
         Err(e) => return err_json_with("vol_open", os_error_fields(&e)),
     };
-    let jid = shared.journal_id;
+    match UsnJournal::query(&vol) {
+        Ok(journal) if cursor_expired(&journal, jid, from_usn) => return err_json("journal_wrapped"),
+        Err(e) => return err_json_with("journal_read", os_error_fields(&e)),
+        Ok(_) => {}
+    }
     let opts = anything_ntfs_io::ReadUsnOptions::immediate(from_usn, 0xFFFF_FFFF, jid);
     let batches = match anything_ntfs_io::UsnJournal::read_batches_with_options(&vol, opts) {
         Ok(b) => b,
@@ -798,7 +911,7 @@ fn handle_since(req: &serde_json::Value, shared: &Arc<Shared>) -> String {
             return err_json_with("journal_read", os_error_fields(&e));
         }
     };
-    let ix = shared.index.read().unwrap();
+    let ix = &snapshot.index;
     let mut raw: Vec<anything_core::merge::RawEvent> = Vec::new();
     let mut skipped = 0u64;
     let mut max_usn = from_usn;
@@ -851,7 +964,7 @@ fn handle_since(req: &serde_json::Value, shared: &Arc<Shared>) -> String {
             }
         }
     }
-    drop(ix);
+    drop(snapshot);
     let merged = anything_core::merge::merge_events(&raw);
     let events: Vec<serde_json::Value> = merged
         .iter()
@@ -903,7 +1016,7 @@ fn handle_since(req: &serde_json::Value, shared: &Arc<Shared>) -> String {
         "truncated": truncated,
         "events": events,
         "watermark": { "journal_id": jid, "usn": watermark_usn },
-        "health": *shared.health.read().unwrap(),
+        "health": health,
     })
     .to_string()
 }
@@ -1281,14 +1394,19 @@ mod tests {
         small.size = 513;
         ix.upsert_record(mkfrn(9, 1), &small);
         Arc::new(Shared {
-            index: RwLock::new(ix),
-            upcase: test_upcase(),
-            usn: RwLock::new(0),
-            journal_id: 1,
-            health: RwLock::new("ready"),
-            skipped: RwLock::new(0),
+            state: RwLock::new(Snapshot {
+                index: ix,
+                upcase: test_upcase(),
+                usn: 0,
+                journal_id: 1,
+                health: "ready",
+                skipped: 0,
+                ascii_fastpath: true,
+                lag_bytes: 0,
+                metrics: Metrics::default(),
+            }),
+            metadata_gate: RwLock::new(()),
             token: "t".to_string(),
-            ascii_fastpath: true,
             volume: "C".to_string(),
         })
     }
@@ -1316,6 +1434,50 @@ mod tests {
             .collect();
         meta["hits"] = serde_json::json!(hits);
         meta
+    }
+
+    #[test]
+    fn expired_cursors_require_rebuilding_even_at_zero_lag() {
+        let mut journal = UsnJournalData {
+            usn_journal_id: 1,
+            first_usn: 10,
+            lowest_valid_usn: 5,
+            next_usn: 20,
+            max_usn: i64::MAX,
+            maximum_size: 1024,
+            allocation_delta: 256,
+            min_supported_major_version: None,
+            max_supported_major_version: None,
+            flags: None,
+            range_track_chunk_size: None,
+            range_track_file_size_threshold: None,
+            bytes_returned: 0,
+        };
+        assert!(cursor_expired(&journal, 1, 0));
+        assert!(!cursor_expired(&journal, 1, 10));
+        assert!(!cursor_expired(&journal, 1, 20));
+        assert!(cursor_expired(&journal, 2, 20));
+        assert!(cursor_expired(&journal, 1, 21));
+        journal.lowest_valid_usn = 12;
+        assert!(cursor_expired(&journal, 1, 11));
+    }
+
+    #[test]
+    fn unhealthy_index_rejects_queries_and_reports_recovery() {
+        let shared = test_shared();
+        for health in ["stale", "resyncing"] {
+            shared.state.write().unwrap().health = health;
+            for op in ["find", "checkpoint", "since"] {
+                let resp = request(
+                    &shared,
+                    serde_json::json!({"op": op, "name": "*", "usn": 0}),
+                );
+                assert_eq!(resp["ok"], false);
+                assert_eq!(resp["error"]["code"], "index_unavailable");
+                assert_eq!(resp["health"], health);
+                assert_eq!(resp["hits"], serde_json::json!([]));
+            }
+        }
     }
 
     #[test]

@@ -826,7 +826,12 @@ fn main() -> Result<()> {
         }
         Cmd::Checkpoint { vol } => {
             match daemon::call_daemon(&vol, serde_json::json!({"op": "checkpoint"})) {
-                Ok(resp) => println!("{}", serde_json::to_string(&resp.meta)?),
+                Ok(resp) => {
+                    println!("{}", serde_json::to_string(&resp.meta)?);
+                    if resp.meta["ok"] != true {
+                        std::process::exit(2);
+                    }
+                }
                 Err(phase) => err_exit(daemon_phase_error(phase, &vol)),
             }
         }
@@ -885,6 +890,8 @@ fn main() -> Result<()> {
                             }
                             return Ok(());
                         }
+                    } else if resp.meta["error"]["code"] == "index_unavailable" {
+                        err_exit(resp.meta);
                     }
                 }
                 if std::time::Instant::now() >= deadline {
